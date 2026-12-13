@@ -1,0 +1,333 @@
+# Session Pager PC program
+
+Session Pager shows your Claude Code sessions on Even Realities G2 glasses: which sessions are
+working, which one waits for you, the last answer, and your plan usage. From the glasses you can
+approve a tool run, answer a question, or send a short phrase to a session whose turn has ended.
+
+This folder is the PC half. It runs on the computer where Claude Code runs and talks only to your
+own phone, over your own Tailscale network. The glasses half is the **Session Pager** plugin in the
+Even app.
+
+Session Pager is an independent project. It is not an official app of Anthropic or Even Realities.
+
+한국어 안내는 [README.ko.md](README.ko.md)에 있습니다.
+
+## What you need
+
+| | |
+| --- | --- |
+| Glasses | Even Realities G2 and the Even app, with the Session Pager plugin installed |
+| PC | Claude Code (terminal or desktop app). Tried on Windows 11. The macOS and Linux parts are written the same way but have not been tried on a real machine yet |
+| Node.js | 24 or later (`node --version`) |
+| Tailscale | Installed and signed in on the PC and on the phone, **with the same account**. HTTPS Certificates turned on in the Tailscale admin console (DNS page) |
+
+There is no sign-up with us, no server of ours, and nothing to pay us. You need your own Tailscale
+account and your own Claude plan or Anthropic Console account for Claude Code; their terms and
+prices apply. Tailscale's free Personal plan is for personal, non-commercial use.
+
+## Set up (about five minutes)
+
+1. Download the latest `session-pager-pc-<version>.zip` from the project's Releases page, check it
+   against `SHA256SUMS.txt` from the same page ([Good to know](#good-to-know)), unpack it
+   anywhere, and open a terminal in the folder. (If you are reading this inside the folder, you
+   already have it.)
+2. Run the setup. It shows each change and asks before making it.
+
+   ```text
+   Windows      .\session-pager.cmd setup
+   macOS/Linux  ./session-pager setup
+   ```
+
+3. On the phone, open **Session Pager** in the Even app and enter the **PC address** and the
+   **Pairing code** (6 digits) that the setup printed. The code works once, for five minutes. For a new one:
+
+   ```text
+   session-pager pair
+   ```
+
+After setup the program lives in `.session-pager` in your home folder, and the command is
+`~\.session-pager\session-pager.cmd` (Windows PowerShell; `"%USERPROFILE%\.session-pager\session-pager.cmd"`
+in cmd) or `~/.session-pager/session-pager` (macOS, Linux). Setup prints the full command too. On
+Windows, keep the `.cmd`. Below it is written `session-pager` for short. The folder you unpacked
+can be deleted. A command the program prints runs as printed in PowerShell. It runs in cmd too
+unless a path in it has `$`, a backtick, `%` or a typographic double quote (“ ” „). A line that
+starts with `node` runs the `node` cmd finds first, and cmd looks in the current folder before the
+PATH: in cmd, run such a line from your home folder. When the line names the installed copy
+(`node "…\.session-pager\app\bridge\cli.mjs"`), you may put
+`"%USERPROFILE%\.session-pager\session-pager.cmd"` in its place. A line that names another copy's
+`cli.mjs` is that copy's command: keep it as it is.
+
+## What setup changes on the PC
+
+Nothing is changed without a yes. `session-pager uninstall` undoes everything below except the
+program files, which `--purge` also removes.
+
+| Change | Where | Why |
+| --- | --- | --- |
+| Program files | `~/.session-pager/app` | The hooks need a place that does not move |
+| Nine read-only hooks and a status-line wrapper | `~/.claude/settings.json`, or the folder `CLAUDE_CONFIG_DIR` names (backed up first to `~/.session-pager/backup`) | They tell the PC program what each session is doing. They never approve or block anything, and your own status line keeps showing. Claude Code waits for the session-end hook as it exits (usually about 0.05 s; at most 4 s if the PC program does not answer); the others run in the background |
+| Optional: a permission hook and turn-end answer hooks | same file | They let a pick on the glasses answer a permission request or a closing question. Setup asks about both in one question, with a risk notice. They do nothing unless you pick on the glasses. The turn-end hooks also add a short note to each new session (SessionStart) that tells Claude how an answer from the glasses arrives, and a guard (PreToolUse and UserPromptSubmit, and PreSkillShellCommand where every Claude Code on the PC is 2.1.332 or later; Claude Code waits for it: about 0.05 to 0.08 s for each command or code run, file edit, connector call and prompt on the Windows PC it was measured on): after an answer or a phrase from the glasses it denies the steps the glasses could not approve in that session until you type in it on the PC |
+| A Tailscale Serve mapping | Tailscale on this PC | Lets your phone reach `127.0.0.1:4177` through your tailnet, over HTTPS. Reachable only by devices in your own tailnet |
+| A start-up file | Windows: the Startup folder. macOS: `~/Library/LaunchAgents`. Linux: `~/.config/systemd/user` | Starts the PC program when you sign in (on Linux, after the one `systemctl --user enable` command that setup prints). One per PC: it starts one port and data folder. Delete the file to stop that |
+
+A session that was already open may not show on the glasses until its next prompt, or until it
+is restarted.
+
+## On the glasses
+
+- **Session list**: every session, the ones that need you first. Under a session that is working or
+  waiting for an approval or input, a dim line shows the step its task list is on. Scroll moves
+  the bar; tap opens the session beside it.
+- **A session**: its last answer in pages. Tap or scroll turns the page. Double tap goes back to
+  the list; double tap on the list asks whether to leave.
+- **A request** (a tool wants permission, or a question with choices): read it, tap, then scroll
+  to a choice and tap. Double tap leaves without answering; the dialog on the PC stays open, so
+  you can answer there too. A question that ended a turn also lists your quick phrases after its
+  choices; picking one sends that phrase in place of an answer.
+- **After an answer**: tap on its last page for your quick phrases (when the session takes one) and *Read earlier turns*.
+  A session whose turn has ended takes a phrase for 30 minutes, even if you were not wearing the
+  glasses then. A session that is still working, one whose turn ended more than 30 minutes ago and
+  a turn whose answer ends on something on the risky list take none.
+- **The glasses menu**: usage, mark all read, and the approval switch.
+
+The phone page has the settings, in groups: **Glasses** (Approve and answer, Send phrases, Hide
+read sessions), **Quick phrases**, and **General** (language: English or Korean; Demo mode, which
+needs no PC).
+
+## What the glasses can and cannot do
+
+- Approving on the glasses is for everyday tool runs. It works only if you said yes to the
+  permission hook in setup; the *Approve and answer* switch on the phone page then starts on.
+  Commands on Session Pager's risky list are left to the PC or the phone even when approval on the
+  glasses is on: delete, push, Git history changes, deploy or publish (app stores and package or
+  repository publishing too), payments and accounts, PC settings, download-and-run, and settings
+  or secret files. The same goes for questions about such actions. The list cannot recognise
+  every command, so read each request in full before you approve it.
+- A request is shown in full before the choices appear, and the first row of every list is a
+  guide row that chooses nothing.
+- The glasses can send only phrases you stored on the phone page. Free text cannot be sent.
+- Every request and closing question that reaches the PC program through the permission hook
+  is written to `audit.log` in the data folder, with how it ended and what was picked.
+- Turning *Approve and answer* off on the phone page (or in the glasses menu) hands everything
+  back to the PC at once.
+- An answer or a phrase sent from the glasses wakes the session. Like a prompt you type, it uses
+  your Claude usage; with an API key it is billed per token.
+- An answer or a phrase from the glasses approves only what it answers. From then until you type
+  in that session on the PC, Session Pager's guard denies what the glasses could not approve as a
+  command: commands on the risky list (in Bash, PowerShell or Monitor, in code that REPL or Eval
+  runs, or inside a skill Claude loads), writing settings or secret files or files outside the
+  project, and connector (MCP) tools that send, publish, merge, push, upload, share, delete or pay,
+  or drive a browser or the desktop, the desktop app's own tools included (auto-merge, sending to
+  another session, moving to the cloud, deleting sessions or worktrees), artifact tools that
+  publish a new version under other names (edit_version, copy_file, declare_capabilities) and
+  deleting records of a page's database (db_write). It holds Claude Code's own tools too when
+  they publish, upload, send or delete outside the PC: Artifact and its comment and data tools,
+  AppifactRepl, ClaudeDesign, DesignSync, Projects, PublishPlugin, ShareOnboardingGuide,
+  SendToProject, SendFile, and moving or starting a self-hosted runner. Reading with them goes on,
+  and so do writes that neither publish, upload, send nor delete, as with the connector tools:
+  rendering a design preview, writing a page's data without deleting records, resolving
+  comments, watching a page without answering its comments, and pinning a page. It also holds removing a worktree (ExitWorktree) and
+  scheduled tasks, which run as sessions of their own: running one, making one, or changing what
+  it runs or when (the desktop app's scheduled tasks, and Claude Code's cloud ones through
+  RemoteTrigger). Claude is told to ask you on the PC first, in its reply: only a reply you type
+  in that session ends the guard, not an answer in a question dialog. Like the list, the guard
+  reads names and command text, so it cannot recognise everything, and it does not hold back
+  starting a new session (the desktop app's start_session or hand_off_to_session, or an agent
+  Claude Code runs in the cloud) or Claude Code's SendMessage to another agent: no guard holds
+  that session or agent.
+  The commands inside a skill are held only where every Claude Code on the PC (the claude command,
+  and the copies the desktop app and editor extensions carry) is 2.1.332 or later, as older
+  versions do not know that hook; setup says when it leaves it out.
+
+## When you are away from the PC
+
+### Keep the PC awake
+
+When the PC sleeps, its Claude Code sessions stop and the phone and glasses cannot reach it. To leave
+work running while you are away, keep the PC from sleeping while it is plugged in. The screen may
+turn off.
+
+- **Claude desktop app.** *Keep computer awake while Claude works* in Settings → Code (or Claude
+  Code) holds the PC awake only while a session is working. It lets go once a turn ends and the
+  session waits for your answer on the glasses, and a closed lid still sleeps. Change the system
+  setting below as well.
+- **Windows.** First note the current value, so you can put it back. In PowerShell:
+
+  ```text
+  powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE
+  ```
+
+  `Current AC Power Setting Index` is the time before sleep while plugged in, in seconds, as a hex
+  number: `0x00000384` is 900 seconds, or 15 minutes. This keeps the PC awake while it is plugged
+  in; the setting on battery stays as it is:
+
+  ```text
+  powercfg /change standby-timeout-ac 0
+  ```
+
+  To undo it, run the same command with the old number of minutes in place of `0` (for example
+  `powercfg /change standby-timeout-ac 15`). To change it in Settings instead, press `Win+R` and
+  enter `ms-settings:powersleep`.
+- **Laptop lid (Windows).** To keep the lid closed, change what closing it does as well: Control
+  Panel → System and Security → Power Options → Choose what the power buttons do, set *When I close
+  the lid* to *Do nothing* for Plugged in, and save the changes. Or with commands (see the current
+  value with `powercfg /qh SCHEME_CURRENT SUB_BUTTONS 5ca83367-6e45-459f-a27b-476b1d01c936`):
+
+  ```text
+  powercfg /setacvalueindex SCHEME_CURRENT SUB_BUTTONS 5ca83367-6e45-459f-a27b-476b1d01c936 0
+  powercfg /setactive SCHEME_CURRENT
+  ```
+
+  To undo it, put the old value (usually `1`, Sleep) in place of the `0` and run both lines again.
+  Some laptops cannot shed heat well with the lid closed: leave it in the open air, not in a bag.
+- **macOS.** On a laptop, turn on *Prevent automatic sleeping on power adapter when the display is
+  off* in System Settings → Battery → Options. On a desktop Mac it is *Prevent automatic sleeping
+  when the display is off* in System Settings → Energy. The names can differ between macOS
+  versions. Keep a MacBook's lid open.
+- **Linux.** Turn off automatic sleep on AC power in your desktop's power settings.
+- After a restart (updates included), the PC program does not run until you log in, and the
+  sessions you had stop.
+
+### Type into a session from your phone (Claude Remote Control)
+
+The glasses can send only stored phrases, and what the guard holds back is released only by typing
+in that session. Away from the PC, Claude Code's Remote Control lets you type into the PC's
+sessions from the Claude app on your phone. It is not part of Session Pager, and Session Pager works
+without it.
+
+- **Who can use it.** Claude Code signed in with a claude.ai plan (Pro, Max and others). It does not
+  work when Claude Code signs in with an API key. On Team and Enterprise an admin has to turn it on
+  first.
+- **Desktop app (Windows too).** Type `/remote-control` (or `/rc`) in a session. To connect every
+  new session, turn on *Connect new sessions to Remote Control* in Settings → Code (or Claude Code).
+- **Terminal.** Start with `claude --remote-control`, or type `/remote-control` in a session. To
+  turn it on for every session, turn on *Enable Remote Control for all sessions* in `/config`.
+- **Phone.** In the Claude app (or claude.ai/code), signed in to the same account, open Code: the
+  PC's sessions are listed by name.
+- The PC must be on and the session (the desktop app or `claude`) running. Keep the PC awake as
+  above.
+- A message sent through Remote Control is a prompt typed in that session, so it releases Session
+  Pager's guard. Unlike an answer from the glasses it can ask for anything: keep your phone locked.
+- For the details, see [Remote Control](https://code.claude.com/docs/en/remote-control) in the
+  Claude Code docs.
+
+## Good to know
+
+- **Read before you approve.** A pick on the glasses counts as yours. The risky list catches the
+  known risky kinds only.
+- **Your phone and glasses can approve for you.** Anyone holding your unlocked phone or wearing
+  your glasses can approve and send phrases. Lock the phone, or turn *Approve and answer* off,
+  when you are away from them.
+- **Phrases cost usage.** Each quick phrase or answer starts a new turn of the session.
+- **Bypass-permissions mode.** When Claude Code runs with `--dangerously-skip-permissions` (or
+  the `bypassPermissions` mode) it asks for nothing: no request reaches the glasses or the risky
+  list, and Session Pager cannot stop a command.
+- **A PC shared with other accounts.** While Session Pager is not running, a program in another
+  account on the same PC could take its port (4177). It gets no session text: the hooks send
+  nothing until the PC program proves it is yours. It cannot act as your phone either: the
+  phone's private key never leaves the phone. It does get what the phone sends (your Tailscale
+  login name, the settings and choices you send), and it could show made-up sessions and
+  requests on your glasses. Use Session Pager on a PC that only you sign in to, or keep it
+  running.
+- **`--state` on another drive.** The data folder takes the permissions of the folder it is in.
+  On another drive, other accounts may be able to read it. Keep it inside your user folder.
+- **Tailscale plan.** The free Personal plan is for personal, non-commercial use. For work, see
+  Tailscale's other plans.
+- **Check the download.** Compare the SHA-256 of the file with `SHA256SUMS.txt` on the Releases
+  page: `certutil -hashfile <file> SHA256` (Windows), `shasum -a 256 <file>` (macOS),
+  `sha256sum <file>` (Linux).
+- **A security problem?** Please report it privately, as [SECURITY.md](SECURITY.md) says.
+
+## Privacy and security
+
+- Session titles, prompts, answers, task-list steps and commands go from the PC to your phone and glasses only.
+  They travel inside your Tailscale network (WireGuard) and over HTTPS. Nothing is sent to the
+  developer, to Even Realities' servers by this plugin, or to any third party.
+- Text that looks like a credential (keys, tokens, passwords) is masked on the PC before it
+  leaves.
+- The PC program listens on `127.0.0.1` only. It refuses anything that arrives through
+  Tailscale Funnel (the public internet), and `session-pager pair` gives no code while Funnel is
+  on for its port.
+- The hooks and the status line send session text only to the PC program itself: it first
+  proves that with the token in the data folder. A program that took its port while it was off
+  gets nothing.
+- Giving out a pairing code and removing a paired phone can only be done from your own account
+  on this PC: the PC program takes those commands only with a token it keeps in the data
+  folder. Keep the data folder inside your user folder (the default is there).
+- A phone is paired with a code shown on the PC and must be signed in to the same Tailscale
+  account. At pairing it makes its own key pair and gives the PC only the public key; the
+  private key never leaves the phone. The phone signs each call with it, and the PC checks the
+  signature with the public key. `session-pager devices` lists paired phones and
+  `session-pager revoke <id>` removes one.
+- Kept on the PC, in the data folder (`~/.session-pager`): the current session list (for each
+  session its folder path, latest prompt and tool lines, transcript path, last answer up to 6,000
+  characters and task list up to 200 characters a step, no step with credential-looking text),
+  until the session ends or 12 hours after its last event; a log of event names and glasses
+  gestures without session text; the audit log; the settings; your original status line setting;
+  the path of your Claude Code folder when `CLAUDE_CONFIG_DIR` moves it, and of the other Claude
+  Code settings files setup put hooks in; for each session that took an answer or a phrase from
+  the glasses, a small mark with its session id and the time (gone when you type in that session,
+  no longer used after 12 hours); and backups of the Claude Code settings file.
+  `session-pager uninstall --purge` deletes them; a folder that also holds files Session Pager did
+  not make is left alone and named instead.
+- Turning on Tailscale HTTPS certificates publishes your PC's tailnet name
+  (`name.tailnet.ts.net`) in public certificate logs. That is how Tailscale's HTTPS works; pick a
+  machine name you do not mind being public.
+- Usage: while the glasses are watching, the PC program runs Claude Code's own `/usage` command
+  every five minutes (`claude -p /usage`), with no tools allowed and a spending cap of $0.02. It
+  is meant to make no model call; if it ever reaches the model, Session Pager turns the check off
+  by itself. It is skipped when the PC program's own environment names an API key, Bedrock, Vertex or
+  Foundry. A key set only in Claude Code's settings is not detected: then run `session-pager usage
+  off`.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `session-pager setup` | Guided setup; safe to run again (after an update, too) |
+| `session-pager pair` | The address and a new one-time code for a phone |
+| `session-pager status` | What is installed and running, and what to fix |
+| `session-pager start` / `stop` | Run in this window (`--background`: without a window) / stop the background one |
+| `session-pager devices` / `revoke <id\|all>` | Paired phones / forget one |
+| `session-pager serve on\|off` | The Tailscale Serve mapping |
+| `session-pager autostart on\|off` | Start when you sign in |
+| `session-pager usage on\|off` | The plan usage check (`claude -p /usage` every five minutes while the glasses watch) |
+| `session-pager uninstall` | Remove the hooks, autostart and the Serve mapping. `--purge` also deletes the data folder |
+
+Options: `--yes` answers yes to every question, `--lang en|ko` picks the language of the tool.
+
+## If something does not work
+
+| What you see | Try |
+| --- | --- |
+| "Cannot reach the PC" on the phone | Is Tailscale on, on both the phone and the PC, with the same account? Run `session-pager status` on the PC. Is the PC asleep? (see [When you are away from the PC](#when-you-are-away-from-the-pc)) |
+| "No Session Pager PC program here" | Check the address from `session-pager pair` (include the port, such as `:8443` or `:10000`, when it shows one) |
+| "Wrong code" or "No code is active" | Run `session-pager pair` again; a code works once, for five minutes |
+| "This phone is no longer paired" on the glasses | The phone was removed on the PC (`revoke`), the data folder was deleted, or the phone was paired by version 0.1 (1.0 pairs in a new way). Pair again |
+| No sessions on the glasses | Hooks installed? (`session-pager status`.) A session opened before setup may need a new prompt or a restart. If you use `CLAUDE_CONFIG_DIR`, run setup in a terminal where it is set: setup then changes that folder |
+| Usage shows "no data" on the glasses | The `claude` command must be on the PATH of the account that runs the PC program (on Windows `claude.exe`, or the `claude.cmd` of an npm install) |
+| A request does not offer choices on the glasses | It is on the risky list, approval on the glasses is off, or the permission hook was not installed (run `session-pager setup` again). Answer on the PC or phone |
+| "SessionEnd hook [...] failed" when Claude Code exits | The program folder the hooks run (or node) was moved or deleted; `session-pager status` names the missing file. Run setup again with the `session-pager` of the downloaded folder (it puts the program back and points the hooks at it), or run `uninstall` with it |
+
+Logs are in the data folder: `bridge.log` (event names and glasses gestures, no session text) and
+`audit.log` (requests that went through the permission hook, and what was picked).
+
+## Remove
+
+```text
+session-pager uninstall
+```
+
+It removes Session Pager's entries from the Claude Code settings and puts back your original
+status line, removes the start-up file (unless it starts Session Pager with another port or data
+folder: that one is left to that install) and the Serve mapping, and stops the program. Add `--purge` to delete the data folder. While
+something still uses the data folder (Session Pager hooks of another port or of another data
+folder that run the program in it, another Claude Code folder or project file setup went into, a
+hook you wrote that names the folder, a settings file that could not be read or holds no valid
+settings, the list of them if it could not be read,
+or a folder that is not there now), it deletes nothing and says what to do first. Then remove the plugin
+in the Even app.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE). Copyright (c) 2026 Ayn Studio.
