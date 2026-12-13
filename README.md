@@ -86,8 +86,9 @@ is restarted.
   choices; picking one sends that phrase in place of an answer.
 - **After an answer**: tap on its last page for your quick phrases (when the session takes one) and *Read earlier turns*.
   A session whose turn has ended takes a phrase for 30 minutes, even if you were not wearing the
-  glasses then. A session that is still working, one whose turn ended more than 30 minutes ago and
-  a turn whose answer ends on something on the risky list take none.
+  glasses then, also when its answer speaks of something on the risky list, such as a push: a
+  phrase does not approve that. A session that is still working and one whose turn ended more than
+  30 minutes ago take none.
 - **The glasses menu**: usage, mark all read, and the approval switch.
 
 The phone page has the settings, in groups: **Glasses** (Approve and answer, Send phrases, Hide

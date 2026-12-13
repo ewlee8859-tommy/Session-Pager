@@ -1,6 +1,6 @@
 {
   "name": "session-pager-pc",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "license": "MIT",
   "description": "Session Pager PC program: shows your Claude Code sessions on Even G2 glasses (unofficial).",

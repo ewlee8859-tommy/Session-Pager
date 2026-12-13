@@ -62,7 +62,7 @@ import { phoneOnlyReason } from './rules.mjs'
 import { createStore } from './state.mjs'
 import { answerLine } from './stop-hook.mjs'
 import { tailnetLogin } from './tailscale.mjs'
-import { WRAP_UP, askPhoneOnlyReason, sayBlockedReason, turnEndQuestion, wrapUpAsk } from './turn-ask.mjs'
+import { WRAP_UP, askPhoneOnlyReason, turnEndQuestion, wrapUpAsk } from './turn-ask.mjs'
 import { claudeEnv, claudeRoots, savedClaudeDir, transcriptTitle } from './title.mjs'
 import { claudeVersion, runUsageCommand, usageState, writeUsageOff } from './usage.mjs'
 
@@ -859,29 +859,32 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         // No phone paired: nothing can answer on the glasses (a phone paired later answers the
         // turns that end after it).
         const off = !glassesApproval ? '안경 승인 꺼짐' : !phonePaired() ? '연결된 폰 없음' : approvalLogin !== false && !ownerLogin ? 'Tailscale 계정 확인 불가' : null
-        // A turn whose end (its answer's last paragraph and the text before it, its "next step"
-        // box) names something risky takes no phrase: "go ahead" would be an approval given on the
-        // glasses. A question there is left to the PC already (turnEndQuestion looks at all of
-        // that and more); should one ever get through, it keeps only its own options (noSay).
-        const blocked = sayBlockedReason(input, wrapUp)
+        // A question whose text or end names something risky is left to the PC (turnEndQuestion):
+        // its options are not offered on the glasses. The phrases are, on every turn, a risky one
+        // too (owner 2026-12-08 and 2026-12-13: "빠른 글은 무조건 열어 놓아라", to stop a session,
+        // say). A phrase cannot approve the risky work: the phrases themselves never name it
+        // (sendable), and the guard (guard-hook.mjs) holds such commands until the user types in
+        // that session.
+        const question = asked && !asked.skip ? asked : null
+        const leftToPc = asked?.skip ? ` (question left to the PC: ${asked.skip})` : ''
         // No question: the turn stays open for a phrase from the glasses ("말 보내기") when that
-        // is on, there is a phrase to send and the turn's end names nothing risky. Also while the
-        // glasses are away, as a question is (owner 2026-12-08: a phrase in every situation): the
-        // glasses put on later can still send the next request to a session that stopped.
-        const noPhrase = asked || off ? null
+        // is on and there is a phrase to send. Also while the glasses are away, as a question is
+        // (owner 2026-12-08: a phrase in every situation): the glasses put on later can still send
+        // the next request to a session that stopped.
+        const noPhrase = question || off ? null
           : unordered() ? 'order unknown'
             : !settings.get().say ? 'phrases off'
               : !sendable().length ? 'no phrases'
-                : blocked
-        if (asked?.skip || off || (!asked && noPhrase)) {
+                : null
+        if (off || (!question && noPhrase)) {
           // A new turn ended: whatever this session asked before is no longer the open question.
           approvals.endAsks(input.session_id, 'new turn ended')
-          log(`stop-wait ${short} ${!asked ? `no question, no phrase (${off ?? noPhrase})` : `left to the PC (${asked.skip ?? off})`}`)
+          log(`stop-wait ${short} ${off ? `left to the PC (${off})` : `no question, no phrase (${noPhrase})${leftToPc}`}`)
           return none()
         }
-        const { entry, wait } = asked ? approvals.addAsk(input, asked, { hookAt: at, noSay: blocked ?? (unordered() ? '순서를 알 수 없는 턴 끝' : null), id: endId }) : approvals.addOpen(input, { hookAt: at, id: endId })
-        if (asked) audit('requested', entry)
-        else log(`stop-wait ${short} open for a phrase`)
+        const { entry, wait } = question ? approvals.addAsk(input, question, { hookAt: at, noSay: unordered() ? '순서를 알 수 없는 턴 끝' : null, id: endId }) : approvals.addOpen(input, { hookAt: at, id: endId })
+        if (question) audit('requested', entry)
+        else log(`stop-wait ${short} open for a phrase${leftToPc}`)
         // The hook went away first (its own timeout, or the session closed): nothing left to pick.
         res.on('close', () => {
           if (!res.writableEnded) approvals.release(entry.id, 'hook ended')
