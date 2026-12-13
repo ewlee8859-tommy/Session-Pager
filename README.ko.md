@@ -14,38 +14,43 @@ English: [README.md](README.md)
 | --- | --- |
 | 안경 | Even Realities G2와 Even 앱, Session Pager 플러그인 설치 |
 | PC | Claude Code(터미널 또는 데스크톱 앱). Windows 11에서 확인했습니다. macOS와 Linux용 부분도 같은 방식으로 만들었지만 실제 기기에서는 아직 확인하지 못했습니다 |
-| Node.js | 24 이상(`node --version`) |
-| Tailscale | PC와 폰에 설치하고 **같은 계정**으로 로그인. Tailscale 관리 화면(DNS)에서 HTTPS Certificates 켜기 |
+| Node.js | 24 이상(`node --version`으로 확인). 없으면 Windows에서는 `winget install OpenJS.NodeJS.LTS`를 실행하고 터미널을 새로 여세요. 다른 컴퓨터는 [nodejs.org](https://nodejs.org)에서 받습니다 |
+| Tailscale | 폰과 PC를 잇는 무료 앱. 없어도 됩니다. 아래 설정이 PC 설치, 로그인, 폰 설치까지 차례로 안내합니다. PC와 폰이 **같은 계정**이어야 합니다 |
 
 우리에게 가입할 일도, 우리 서버도, 우리에게 낼 돈도 없습니다. 내 Tailscale 계정, 그리고 Claude Code에 쓸 내 Claude 요금제나 Anthropic Console 계정이 필요하고, 각 서비스의 약관과 요금을 따릅니다. Tailscale의 무료 Personal 요금제는 개인적·비상업적 사용용입니다.
 
 ## 설정 (5분쯤)
 
-1. 프로젝트의 Releases 쪽에서 최신 `session-pager-pc-<버전>.zip`을 내려받아 같은 곳의 `SHA256SUMS.txt`와 맞는지 확인하고([알아 둘 점](#알아-둘-점)), 아무 곳에나 풀고, 그 폴더에서 터미널을 엽니다. (이 글을 그 폴더 안에서 읽고 있다면 이미 받은 것입니다.)
-2. 설정을 실행합니다. 바꿀 것을 하나씩 보여 주고, 바꾸기 전에 묻습니다.
+1. 터미널(Windows는 PowerShell)을 열고 한 줄을 실행합니다. 처음이면 `Ok to proceed?`라고 묻습니다. Enter를 누르세요.
 
    ```text
-   Windows      .\session-pager.cmd setup
-   macOS/Linux  ./session-pager setup
+   Windows      npx.cmd session-pager@latest setup
+   macOS/Linux  npx session-pager@latest setup
    ```
 
+2. 묻는 대로 답합니다. 바꿀 것을 하나씩 보여 주고, 바꾸기 전에 묻습니다. Tailscale이 없으면 설치할지 묻고, 로그인할 페이지와 허용할 페이지를 열고, 폰에서 설치할 QR을 보여 줍니다. 하나가 끝나면 저절로 다음으로 넘어갑니다.
 3. 폰의 Even 앱에서 **Session Pager**를 열고, 설정이 보여 준 **PC 주소**와 **연결 코드**(6자리 숫자)를 넣습니다. 코드는 5분 동안 한 번만 쓸 수 있습니다. 새 코드는 이렇게 받습니다.
 
    ```text
    session-pager pair
    ```
 
-설정이 끝나면 프로그램은 홈 폴더의 `.session-pager`에 있고, 명령은 `~\.session-pager\session-pager.cmd`(Windows PowerShell, cmd에서는 `"%USERPROFILE%\.session-pager\session-pager.cmd"`) 또는 `~/.session-pager/session-pager`(macOS, Linux)입니다. 설정도 전체 명령을 보여 줍니다. Windows에서는 `.cmd`까지 씁니다. 아래에서는 줄여서 `session-pager`로 적습니다. 처음에 푼 폴더는 지워도 됩니다. 프로그램이 보여 주는 명령은 PowerShell에서 적힌 그대로 실행됩니다. 경로에 `$`, 역따옴표, `%`, 둥근 큰따옴표(“ ” „)가 없으면 cmd에서도 됩니다. `node`로 시작하는 줄은 cmd가 먼저 찾은 `node`를 실행하는데, cmd는 PATH보다 현재 폴더를 먼저 찾습니다. cmd에서는 그런 줄을 홈 폴더에서 실행하세요. 설치된 사본을 가리키는 줄(`node "…\.session-pager\app\bridge\cli.mjs"`)이면 그 자리에 `"%USERPROFILE%\.session-pager\session-pager.cmd"`를 써도 됩니다. 다른 사본의 `cli.mjs`를 가리키는 줄은 그 사본의 명령이니 그대로 두세요.
+설정이 끝나면 프로그램은 홈 폴더의 `.session-pager`에 있고, 명령은 `~\.session-pager\session-pager.cmd`(Windows PowerShell, cmd에서는 `"%USERPROFILE%\.session-pager\session-pager.cmd"`) 또는 `~/.session-pager/session-pager`(macOS, Linux)입니다. 설정도 전체 명령을 보여 줍니다. Windows에서는 `.cmd`까지 씁니다. 아래에서는 줄여서 `session-pager`로 적습니다. 프로그램이 보여 주는 명령은 PowerShell에서 적힌 그대로 실행됩니다. 경로에 `$`, 역따옴표, `%`, 둥근 큰따옴표(“ ” „)가 없으면 cmd에서도 됩니다. `node`로 시작하는 줄은 cmd가 먼저 찾은 `node`를 실행하는데, cmd는 PATH보다 현재 폴더를 먼저 찾습니다. cmd에서는 그런 줄을 홈 폴더에서 실행하세요. 설치된 사본을 가리키는 줄(`node "…\.session-pager\app\bridge\cli.mjs"`)이면 그 자리에 `"%USERPROFILE%\.session-pager\session-pager.cmd"`를 써도 됩니다. 다른 사본의 `cli.mjs`를 가리키는 줄은 그 사본의 명령이니 그대로 두세요.
+
+**업데이트**: 1번의 한 줄을 다시 실행합니다. 설정과 연결한 폰은 그대로 남습니다.
+
+**npx 없이 파일로 설치**: 프로젝트의 Releases 페이지에서 최신 `session-pager-pc-<버전>.zip`을 내려받아 같은 곳의 `SHA256SUMS.txt`와 맞는지 확인하고([알아 둘 점](#알아-둘-점)), 아무 곳에나 풀고, 그 폴더의 터미널에서 `.\session-pager.cmd setup`(Windows) 또는 `./session-pager setup`(macOS, Linux)을 실행합니다. 설정이 끝나면 푼 폴더는 지워도 됩니다.
 
 ## 설정이 PC에서 바꾸는 것
 
-"예"라고 답하지 않은 것은 바꾸지 않습니다. 아래는 프로그램 파일을 빼고 모두 `session-pager uninstall`로 되돌립니다. 프로그램 파일은 `--purge`를 붙이면 함께 지웁니다.
+"예"라고 답하지 않은 것은 바꾸지 않습니다. 아래는 프로그램 파일과 Tailscale을 빼고 모두 `session-pager uninstall`로 되돌립니다. 프로그램 파일은 `--purge`를 붙이면 함께 지웁니다.
 
 | 바꾸는 것 | 위치 | 이유 |
 | --- | --- | --- |
 | 프로그램 파일 | `~/.session-pager/app` | 훅이 가리킬, 옮겨지지 않는 자리가 필요합니다 |
 | 읽기 전용 훅 9개와 상태 표시줄 덧씌우기 | `~/.claude/settings.json` 또는 `CLAUDE_CONFIG_DIR`이 가리키는 폴더(먼저 `~/.session-pager/backup`에 백업) | 각 세션이 무엇을 하는지 PC 프로그램에 알립니다. 아무것도 승인하거나 막지 않고, 원래 상태 표시줄도 그대로 보입니다. 세션 종료 훅은 Claude Code가 끝날 때 기다립니다(보통 약 0.05초, PC 프로그램이 답하지 않으면 최대 4초). 나머지는 배경에서 돕니다 |
 | 선택: 권한 요청 훅과 턴 끝 답 훅 | 같은 파일 | 안경에서 고른 답으로 권한 요청이나 마지막 질문에 답합니다. 설정이 위험 안내와 함께 둘을 한 번에 묻습니다. 안경에서 고르지 않으면 아무 일도 하지 않습니다. 턴 끝 답 훅은 새 세션마다 안경의 답이 어떻게 오는지 알리는 짧은 안내(SessionStart)도 붙이고, 안전장치(PreToolUse와 UserPromptSubmit, PC의 Claude Code가 모두 2.1.332 이상이면 PreSkillShellCommand도. Claude Code가 기다리며, 측정한 Windows PC에서 명령이나 코드 실행·파일 편집·외부 연결 도구 호출·프롬프트마다 약 0.05~0.08초)도 넣습니다. 안전장치는 안경에서 답이나 말을 받은 세션에서, PC에서 그 세션에 입력할 때까지 안경에서 승인할 수 없는 일을 막습니다 |
+| 선택: Tailscale | Tailscale이 정한 자리 | 없을 때만 묻습니다. Windows에서는 winget이 Tailscale의 공식 설치 파일을 받습니다. 우리 파일에는 들어 있지 않고, `uninstall`도 지우지 않습니다(Windows의 설치된 앱에서 지웁니다) |
 | Tailscale Serve 연결 | 이 PC의 Tailscale | 폰이 내 Tailscale 망을 거쳐 HTTPS로 `127.0.0.1:4177`에 닿게 합니다. 내 망의 기기만 닿습니다 |
 | 자동 시작 파일 | Windows: 시작프로그램 폴더. macOS: `~/Library/LaunchAgents`. Linux: `~/.config/systemd/user` | 로그인할 때 PC 프로그램을 시작합니다(Linux는 설정이 보여 주는 `systemctl --user enable` 명령을 한 번 실행한 뒤부터). PC마다 하나이고, 포트와 저장 폴더 하나를 시작합니다. 파일을 지우면 꺼집니다 |
 
@@ -166,7 +171,7 @@ PC가 잠들면 Claude Code 세션도 멈추고, 폰과 안경은 PC에 닿지 �
 | 안경에 세션이 없음 | 훅이 설치되어 있나요?(`session-pager status`) 설정 전에 열려 있던 세션은 프롬프트를 새로 보내거나 다시 시작해야 보일 수 있습니다. `CLAUDE_CONFIG_DIR`을 쓰면 그 변수가 설정된 터미널에서 설정을 실행합니다. 그러면 그 폴더를 바꿉니다 |
 | 안경의 사용량이 "정보 없음" | PC 프로그램을 실행하는 계정의 PATH에 `claude` 명령이 있어야 합니다(Windows에서는 `claude.exe`나 npm으로 설치한 `claude.cmd`) |
 | 요청에 안경 선택지가 나오지 않음 | 위험 목록에 들었거나, 안경 승인이 꺼져 있거나, 권한 요청 훅을 설치하지 않았습니다(`session-pager setup`을 다시 실행). PC나 폰에서 답합니다 |
-| Claude Code가 끝날 때 "SessionEnd hook [...] failed" | 훅이 실행하는 프로그램 폴더(또는 node)가 옮겨졌거나 지워졌습니다. `session-pager status`가 없는 파일을 알려 줍니다. 내려받은 폴더의 `session-pager`로 설정을 다시 실행하거나(프로그램을 되돌리고 훅을 그쪽으로 고칩니다) `uninstall`을 실행합니다 |
+| Claude Code가 끝날 때 "SessionEnd hook [...] failed" | 훅이 실행하는 프로그램 폴더(또는 node)가 옮겨졌거나 지워졌습니다. `session-pager status`가 없는 파일을 알려 줍니다. [설정](#설정-5분쯤) 1번의 한 줄을 다시 실행하거나(프로그램을 되돌리고 훅을 그쪽으로 고칩니다) 그 줄의 `setup`을 `uninstall`로 바꿔 실행합니다 |
 
 기록은 저장 폴더에 있습니다. `bridge.log`(이벤트 이름과 안경 동작, 세션 글 없음), `audit.log`(권한 요청 훅을 거친 요청과 고른 것).
 

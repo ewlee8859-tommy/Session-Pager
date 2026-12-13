@@ -1,7 +1,6 @@
 {
-  "name": "session-pager-pc",
-  "version": "1.0.1",
-  "private": true,
+  "name": "session-pager",
+  "version": "1.1.0",
   "license": "MIT",
   "description": "Session Pager PC program: shows your Claude Code sessions on Even G2 glasses (unofficial).",
   "type": "module",
@@ -10,5 +9,20 @@
   },
   "engines": {
     "node": ">=24.0.0"
+  },
+  "keywords": [
+    "claude-code",
+    "even-realities",
+    "even-g2",
+    "smart-glasses",
+    "tailscale"
+  ],
+  "homepage": "https://github.com/ewlee8859-tommy/Session-Pager#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ewlee8859-tommy/Session-Pager.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ewlee8859-tommy/Session-Pager/issues"
   }
 }

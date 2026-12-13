@@ -12,6 +12,7 @@ export const RUNTIME = [
   'event-hook.mjs',
   'files.mjs',
   'guard-hook.mjs',
+  'guide.mjs',
   'history.mjs',
   'i18n.mjs',
   'install.mjs',
@@ -29,17 +30,19 @@ export const RUNTIME = [
   'usage.mjs',
 ]
 
-// The package.json of an installed copy and of the release package: no dependencies at all.
-export function packageJson(version) {
+// The package.json of an installed copy and of the release package: no dependencies at all. The
+// name is the one on npm, so that `npx session-pager setup` runs it; repoUrl is the public repository.
+export function packageJson(version, { repoUrl = '' } = {}) {
   return {
-    name: 'session-pager-pc',
+    name: 'session-pager',
     version,
-    private: true,
     license: 'MIT',
     description: 'Session Pager PC program: shows your Claude Code sessions on Even G2 glasses (unofficial).',
     type: 'module',
     bin: { 'session-pager': 'bridge/cli.mjs' },
     engines: { node: '>=24.0.0' },
+    keywords: ['claude-code', 'even-realities', 'even-g2', 'smart-glasses', 'tailscale'],
+    ...(repoUrl ? { homepage: `${repoUrl}#readme`, repository: { type: 'git', url: `git+${repoUrl}.git` }, bugs: { url: `${repoUrl}/issues` } } : {}),
   }
 }
 

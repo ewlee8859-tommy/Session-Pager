@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Session Pager on the PC: one command for setting up, running and looking after the bridge.
 //
-//   session-pager setup            guided setup: program folder, Claude Code hooks, Tailscale Serve,
-//                                start with the PC, first pairing. Every change is shown and asked first.
+//   session-pager setup            guided setup: program folder, Claude Code hooks, Tailscale (its
+//                                install, sign-in and Serve, bridge/guide.mjs), start with the PC,
+//                                first pairing. Every change is shown and asked first.
 //   session-pager start            run the bridge in this window (Ctrl+C stops); --background detaches
 //   session-pager stop             stop a bridge running in the background
 //   session-pager pair             the address and a one-time code to type on the phone
@@ -29,6 +30,7 @@ import { autostartPlan, autostartState, autostartTarget, autostartUnreadable, re
 import { bareOrQuoted, createSettings, defaultStateDir, DENIED, GONE, isLink, leadsNowhere, linkTarget, LOCAL_HEADER, newNonce, NONCE_HEADER, programCommand, PROOF_HEADER, provenByBridge, quoted, readLocalToken, removeFile, removeTree, runnable, STATE_FILES, STATE_FOLDERS, stateDir, statCode, VERSION, workspaceRoot } from './config.mjs'
 import { MAX_DEVICES } from './devices.mjs'
 import { LAUNCHER_CMD, LAUNCHER_SH, RUNTIME, packageJson } from './files.mjs'
+import { guideHttps, guidePhone, guideTailscale, installPlan, openMacApp, openPage, runInstaller, runServe } from './guide.mjs'
 import { isLang, osLang } from './i18n.mjs'
 import { hookPorts, installed, namesFolder, parseSettings, PORT_TAKEN, portFolders, run as hooks, usesFolder } from './install.mjs'
 import { phoneAddress, runTailscale, serveConfig, serveOffArgs, serveOnArgs, servePlan, tailnet } from './tailscale.mjs'
@@ -37,6 +39,7 @@ import { clearUsageOff, usageSkipReason, usageState, writeUsageOff } from './usa
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_PORT = 4177
+const NPX = /[\\/]_npx[\\/]/ // where npx keeps what it runs, until it is cleaned
 const MIN_NODE = 24
 
 // --- Words -------------------------------------------------------------------------------
@@ -80,6 +83,24 @@ const WORDS = {
     tsOff: 'Tailscale에 로그인되어 있지 않습니다. Tailscale을 열어 로그인하세요.',
     tsNoHttps: 'Tailscale HTTPS 인증서가 꺼져 있습니다. https://login.tailscale.com/admin/dns 에서 HTTPS Certificates를 켜세요.',
     tsReady: (dns) => `Tailscale 켜짐: ${dns}`,
+    // setup's Tailscale guide (bridge/guide.mjs)
+    guideWait: '끝나면 저절로 이어집니다. (기다리지 않고 넘어가려면 Enter)',
+    guideInstallAsk: (c) => `Tailscale이 없습니다. 폰과 PC를 안전하게 잇는 무료 앱입니다. 지금 설치할까요? (공식 설치 파일을 받습니다. Windows가 허용할지 물으면 '예'를 누르세요)  ${c}`,
+    guideInstallPageAsk: (url) => `Tailscale이 없습니다. 폰과 PC를 안전하게 잇는 무료 앱입니다. 다운로드 페이지를 열까요?  ${url}`,
+    guideInstallShell: 'Tailscale이 없습니다. 폰과 PC를 안전하게 잇는 무료 앱입니다. 다른 터미널에서 공식 설치 명령과 로그인 명령을 차례로 실행하세요.',
+    guideInstallFailed: (url) => `설치가 끝나지 않았습니다. 다운로드 페이지를 열었으니 거기서 설치하세요: ${url}`,
+    guideInstalled: 'Tailscale이 설치되어 있습니다.',
+    guideSignInAsk: 'Tailscale에 로그인해야 합니다. 로그인 페이지를 열까요? (구글·애플·마이크로소프트 계정 등으로 됩니다. 처음이면 무료로 가입됩니다)',
+    guideSignInLink: (url) => `브라우저에서 로그인하고 Connect를 누르세요. 열리지 않으면 이 주소를 여세요: ${url}`,
+    guideSignInTray: '로그인 페이지를 열지 못했습니다. 화면 오른쪽 아래의 Tailscale 아이콘을 누르고 Log in을 고르세요.',
+    guideSignInMac: 'Tailscale 앱을 열었습니다. 앱에서 로그인하세요. VPN 구성을 추가할지 물으면 허용하세요.',
+    guideSignInShell: '다른 터미널에서 실행하고, 나오는 주소를 열어 로그인하세요: sudo tailscale up --operator=$USER',
+    guideServeLink: (url) => `처음 한 번은 Tailscale에서 허용해야 합니다. 브라우저에 열린 페이지에서 Enable을 누르세요. Funnel(인터넷 공개) 선택이 보이면 끄세요. 쓰지 않습니다. 적용에 1분쯤 걸릴 수 있습니다. 열리지 않으면 이 주소를 여세요: ${url}`,
+    guideHttps: (url) => `Tailscale HTTPS 인증서가 꺼져 있습니다. 열린 페이지의 맨 아래 HTTPS Certificates에서 Enable HTTPS를 누르세요: ${url}`,
+    guidePhone: '폰에도 Tailscale이 있어야 합니다. 폰 카메라로 이 QR을 찍어 설치하고, 이 PC와 같은 계정으로 로그인하세요.',
+    guidePhoneFound: '폰이 연결되었습니다.',
+    guideLater: '폰 연결이 남았습니다. Tailscale을 준비한 뒤 setup을 다시 실행하면 이어서 합니다.',
+    copyNpx: 'npx로 실행한 파일은 임시 폴더에 있어 지워질 수 있으므로, 복사하지 않으면 설정할 수 없습니다. 아무것도 바꾸지 않았습니다.',
     serveOn: (address) => `Tailscale Serve 연결됨: 폰에 넣을 주소 ${address}`,
     serveMissing: 'Tailscale Serve 연결이 없습니다. session-pager serve on 을 실행하세요.',
     serveAsk: (command) => `내 Tailscale 망 안에서만 열립니다. 실행할까요?  ${command}`,
@@ -268,6 +289,24 @@ const WORDS = {
     tsOff: 'Tailscale is not signed in. Open Tailscale and sign in.',
     tsNoHttps: 'Tailscale HTTPS certificates are off. Turn on HTTPS Certificates at https://login.tailscale.com/admin/dns',
     tsReady: (dns) => `Tailscale is on: ${dns}`,
+    // setup's Tailscale guide (bridge/guide.mjs)
+    guideWait: 'Setup goes on by itself when that is done. (Enter: go on without it)',
+    guideInstallAsk: (c) => `Tailscale is not installed. It is a free app that connects your phone and this PC privately. Install it now? (This gets the official installer. When Windows asks whether to allow it, choose Yes)  ${c}`,
+    guideInstallPageAsk: (url) => `Tailscale is not installed. It is a free app that connects your phone and this PC privately. Open the download page?  ${url}`,
+    guideInstallShell: 'Tailscale is not installed. It is a free app that connects your phone and this PC privately. In another terminal, run the official install command, then the sign-in command.',
+    guideInstallFailed: (url) => `The installation did not finish. The download page is open: install it from there: ${url}`,
+    guideInstalled: 'Tailscale is installed.',
+    guideSignInAsk: 'Tailscale needs you to sign in. Open the sign-in page? (A Google, Apple or Microsoft account will do; the first sign-in creates a free account)',
+    guideSignInLink: (url) => `Sign in and press Connect in the browser. If no page opened, open this address: ${url}`,
+    guideSignInTray: 'The sign-in page could not be opened. Click the Tailscale icon at the bottom right of the screen and choose Log in.',
+    guideSignInMac: 'The Tailscale app is open. Sign in there, and allow the VPN configuration when macOS asks.',
+    guideSignInShell: 'Run this in another terminal and open the address it prints to sign in: sudo tailscale up --operator=$USER',
+    guideServeLink: (url) => `The first time, Tailscale asks you to allow this. Press Enable on the page that opened. If it offers Funnel (open to the internet), turn that off: it is not used. It can take about a minute. If no page opened, open this address: ${url}`,
+    guideHttps: (url) => `Tailscale HTTPS certificates are off. On the page that opened, press Enable HTTPS under HTTPS Certificates, at the bottom: ${url}`,
+    guidePhone: 'The phone needs Tailscale too. Scan this with the phone camera, install it, and sign in with the same account as on this PC.',
+    guidePhoneFound: 'The phone is connected.',
+    guideLater: 'The phone is not connected yet. Get Tailscale ready and run setup again: it goes on from here.',
+    copyNpx: 'What npx runs is in a temporary folder that may be deleted, so setup cannot go on without the copy. Nothing was changed.',
     serveOn: (address) => `Tailscale Serve is set: the address for the phone is ${address}`,
     serveMissing: 'No Tailscale Serve mapping yet. Run: session-pager serve on',
     serveAsk: (command) => `This opens the bridge inside your own tailnet only. Run it?  ${command}`,
@@ -441,6 +480,16 @@ function terminal() {
         reader.close()
         ok(answer)
       }))
+    },
+    // Enter while setup waits for something done elsewhere. Ctrl+C ends the program, as it does
+    // when nothing reads the keys.
+    enter() {
+      const reader = createInterface({ input: process.stdin, output: process.stdout })
+      reader.on('SIGINT', () => {
+        reader.close()
+        process.exit(130)
+      })
+      return { pressed: new Promise((ok) => reader.once('line', () => ok(true))), close: () => reader.close() }
     },
   }
 }
@@ -694,13 +743,15 @@ async function revoke(ctx) {
   return 0
 }
 
-// Turns the Serve mapping on. Returns the phone address, or null.
-async function serveOn(ctx) {
-  const net = await ctx.deps.tailnet()
+// Turns the Serve mapping on. Returns the phone address, or null. With `guide` (setup in a
+// terminal) whatever is missing on the way is offered and waited for, the phone included.
+async function serveOn(ctx, { guide = false } = {}) {
+  let net = await ctx.deps.tailnet()
+  if (guide) net = await guideTailscale(ctx, net, (question) => confirm(ctx, question))
   if (!net.installed) return void ctx.out(ctx.t.tsMissing) ?? null
   if (!net.running || !net.dns) return void ctx.out(ctx.t.tsOff) ?? null
   ctx.out(ctx.t.tsReady(net.dns))
-  if (!net.https) ctx.out(ctx.t.tsNoHttps)
+  if (!net.https && !guide) ctx.out(ctx.t.tsNoHttps)
   let plan = servePlan((await ctx.deps.serveConfig()) ?? {}, ctx.port)
   if (plan.funnel) return void ctx.out(ctx.t.funnel(plan.current)) ?? null
   if (plan.current === null) {
@@ -708,7 +759,7 @@ async function serveOn(ctx) {
     const args = serveOnArgs(plan.free, ctx.port)
     if (!(await confirm(ctx, ctx.t.serveAsk(`tailscale ${args.join(' ')}`)))) return null
     // The first use of Serve in a tailnet answers with a link to allow it: show what it said.
-    const run = await ctx.deps.runTailscale(args, { timeout: 30_000 })
+    const run = guide ? await runServe(ctx, args) : await ctx.deps.runTailscale(args, { timeout: 30_000 })
     plan = servePlan((await ctx.deps.serveConfig()) ?? {}, ctx.port)
     if (plan.current === null) {
       ctx.out(ctx.t.serveFailed)
@@ -717,8 +768,10 @@ async function serveOn(ctx) {
     }
     if (plan.funnel) return void ctx.out(ctx.t.funnel(plan.current)) ?? null
   }
+  if (guide && !net.https) await guideHttps(ctx)
   const address = phoneAddress(net.dns, plan.current)
   ctx.out(ctx.t.serveOn(address))
+  if (guide && !net.phones) await guidePhone(ctx)
   return address
 }
 
@@ -1047,6 +1100,10 @@ async function setup(ctx) {
       // Go on from the copy, so every path that gets written points there.
       return ctx.deps.handOver(join(app, 'bridge', 'cli.mjs'), ctx.argv)
     }
+    if (NPX.test(HERE)) {
+      ctx.out(ctx.t.copyNpx)
+      return 1
+    }
     ctx.out(ctx.t.copyKept)
   } else ctx.out(ctx.t.inPlace(dirname(here)))
 
@@ -1082,7 +1139,7 @@ async function setup(ctx) {
 
   // 3. Tailscale Serve: the only way in from the phone.
   ctx.out(ctx.t.step(3, STEPS, ctx.t.sTailscale))
-  const address = await serveOn(ctx)
+  const address = await serveOn(ctx, { guide: ctx.io.tty })
 
   // 4. Start with the PC. Not when the hooks did not go in: a file that starts this folder on a
   // port whose hooks name another one takes the port from that one at the next sign-in (review 15).
@@ -1130,7 +1187,7 @@ async function setup(ctx) {
   if (!running && (await confirm(ctx, ctx.t.startAsk))) await start({ ...ctx, flags: new Set([...ctx.flags, 'background']) })
   if (address && (await bridgeStatus(ctx))) await pair(ctx)
   ctx.out(hooksFailed ? ctx.t.doneExceptHooks : ctx.t.done)
-  if (address) ctx.out(ctx.t.doneNext)
+  ctx.out(address ? ctx.t.doneNext : ctx.t.guideLater)
   ctx.out(ctx.t.command(`${commandName(ctx, [ctx.dir])} pair${portState(ctx)}`))
   return hooksFailed ? 1 : 0
 }
@@ -1517,9 +1574,14 @@ export async function main(argv, { io = terminal(), deps = {}, home = homedir() 
     // CLAUDE_CONFIG_DIR (for the real home folder only: a test's home never reaches it), else the
     // folder setup used last time, else ~/.claude (bridge/title.mjs).
     file: resolve(values.file ?? join(claudeSettingsDir(dir, process.env, home), 'settings.json')),
-    deps: { tailnet, serveConfig, runTailscale, handOver, autostart: {}, ...deps },
+    deps: {
+      tailnet, serveConfig, runTailscale, handOver, autostart: {},
+      platform: process.platform, installPlan, runInstaller, openPage, openMacApp, pollMs: 2000, // setup's guide
+      ...deps,
+    },
   }
-  const command = rest[0] ?? 'help'
+  // --help goes first: `setup --help` shows the help, it does not set anything up.
+  const command = flags.has('help') || rest.includes('-h') ? 'help' : rest[0] ?? 'help'
   if (command === 'setup') return setup(ctx)
   if (command === 'start') return start(ctx)
   if (command === 'stop') return stop(ctx)
@@ -1540,7 +1602,18 @@ export async function main(argv, { io = terminal(), deps = {}, home = homedir() 
   return command === 'help' ? 0 : 1
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+// Run as a program, not imported. npm puts a link to this file in its bin folder (macOS, Linux),
+// and Node gives the real file here but the link in argv: both are compared by the real file.
+function isProgram(path) {
+  if (!path) return false
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(path)).href
+  } catch {
+    return false
+  }
+}
+
+if (isProgram(process.argv[1]) || import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   main(process.argv.slice(2)).then((code) => {
     process.exitCode = code
   }, (error) => {

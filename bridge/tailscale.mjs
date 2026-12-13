@@ -39,14 +39,16 @@ export function findTailscale(platform = process.platform, env = process.env, ex
   return tailscaleCandidates(platform, env).find((path) => exists(path)) ?? onPath([platform === 'win32' ? 'tailscale.exe' : 'tailscale'], platform, env, exists)
 }
 
-// Runs one tailscale command without a shell. Never rejects.
-export function runTailscale(args, { command = findTailscale(), timeout = 8000 } = {}) {
+// Runs one tailscale command without a shell. Never rejects. onText gets what it prints as it
+// comes (a link to open, while the command waits); signal ends it early.
+export function runTailscale(args, { command = findTailscale(), timeout = 8000, signal, onText } = {}) {
   return new Promise((ok) => {
     if (!command) return ok({ ok: false, missing: true, stdout: '', stderr: '' })
-    execFile(command, args, { windowsHide: true, timeout, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+    const child = execFile(command, args, { windowsHide: true, timeout, maxBuffer: 32 * 1024 * 1024, ...(signal ? { signal } : {}) }, (error, stdout, stderr) => {
       if (error?.code === 'ENOENT') return ok({ ok: false, missing: true, stdout: '', stderr: '' })
       ok({ ok: !error, missing: false, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') })
     })
+    if (onText) for (const stream of [child.stdout, child.stderr]) stream?.on('data', (part) => onText(String(part)))
   })
 }
 

@@ -18,8 +18,8 @@ Session Pager is an independent project. It is not an official app of Anthropic 
 | --- | --- |
 | Glasses | Even Realities G2 and the Even app, with the Session Pager plugin installed |
 | PC | Claude Code (terminal or desktop app). Tried on Windows 11. The macOS and Linux parts are written the same way but have not been tried on a real machine yet |
-| Node.js | 24 or later (`node --version`) |
-| Tailscale | Installed and signed in on the PC and on the phone, **with the same account**. HTTPS Certificates turned on in the Tailscale admin console (DNS page) |
+| Node.js | 24 or later (check with `node --version`). Without it, run `winget install OpenJS.NodeJS.LTS` on Windows and open a new terminal; elsewhere get it at [nodejs.org](https://nodejs.org) |
+| Tailscale | The free app that connects the phone and the PC. You need not have it yet: the setup below takes you through installing it on the PC, signing in, and getting it on the phone. PC and phone use **the same account** |
 
 There is no sign-up with us, no server of ours, and nothing to pay us. You need your own Tailscale
 account and your own Claude plan or Anthropic Console account for Claude Code; their terms and
@@ -27,17 +27,17 @@ prices apply. Tailscale's free Personal plan is for personal, non-commercial use
 
 ## Set up (about five minutes)
 
-1. Download the latest `session-pager-pc-<version>.zip` from the project's Releases page, check it
-   against `SHA256SUMS.txt` from the same page ([Good to know](#good-to-know)), unpack it
-   anywhere, and open a terminal in the folder. (If you are reading this inside the folder, you
-   already have it.)
-2. Run the setup. It shows each change and asks before making it.
+1. Open a terminal (PowerShell on Windows) and run one line. The first time it asks
+   `Ok to proceed?`: press Enter.
 
    ```text
-   Windows      .\session-pager.cmd setup
-   macOS/Linux  ./session-pager setup
+   Windows      npx.cmd session-pager@latest setup
+   macOS/Linux  npx session-pager@latest setup
    ```
 
+2. Answer its questions. It shows each change and asks before making it. Without Tailscale it
+   offers to install it, opens the pages to sign in and to allow the connection, and shows a QR code
+   for the phone. When one step is done it goes on to the next by itself.
 3. On the phone, open **Session Pager** in the Even app and enter the **PC address** and the
    **Pairing code** (6 digits) that the setup printed. The code works once, for five minutes. For a new one:
 
@@ -48,8 +48,7 @@ prices apply. Tailscale's free Personal plan is for personal, non-commercial use
 After setup the program lives in `.session-pager` in your home folder, and the command is
 `~\.session-pager\session-pager.cmd` (Windows PowerShell; `"%USERPROFILE%\.session-pager\session-pager.cmd"`
 in cmd) or `~/.session-pager/session-pager` (macOS, Linux). Setup prints the full command too. On
-Windows, keep the `.cmd`. Below it is written `session-pager` for short. The folder you unpacked
-can be deleted. A command the program prints runs as printed in PowerShell. It runs in cmd too
+Windows, keep the `.cmd`. Below it is written `session-pager` for short. A command the program prints runs as printed in PowerShell. It runs in cmd too
 unless a path in it has `$`, a backtick, `%` or a typographic double quote (“ ” „). A line that
 starts with `node` runs the `node` cmd finds first, and cmd looks in the current folder before the
 PATH: in cmd, run such a line from your home folder. When the line names the installed copy
@@ -57,16 +56,25 @@ PATH: in cmd, run such a line from your home folder. When the line names the ins
 `"%USERPROFILE%\.session-pager\session-pager.cmd"` in its place. A line that names another copy's
 `cli.mjs` is that copy's command: keep it as it is.
 
+**To update**, run the line of step 1 again. Your settings and paired phones stay.
+
+**Without npx**, from a file: download the latest `session-pager-pc-<version>.zip` from the
+project's Releases page, check it against `SHA256SUMS.txt` from the same page
+([Good to know](#good-to-know)), unpack it anywhere, and in a terminal in that folder run
+`.\session-pager.cmd setup` (Windows) or `./session-pager setup` (macOS, Linux). After setup that
+folder can be deleted.
+
 ## What setup changes on the PC
 
-Nothing is changed without a yes. `session-pager uninstall` undoes everything below except the
-program files, which `--purge` also removes.
+Nothing is changed without a yes. `session-pager uninstall` undoes everything below except
+Tailscale itself and the program files, which `--purge` also removes.
 
 | Change | Where | Why |
 | --- | --- | --- |
 | Program files | `~/.session-pager/app` | The hooks need a place that does not move |
 | Nine read-only hooks and a status-line wrapper | `~/.claude/settings.json`, or the folder `CLAUDE_CONFIG_DIR` names (backed up first to `~/.session-pager/backup`) | They tell the PC program what each session is doing. They never approve or block anything, and your own status line keeps showing. Claude Code waits for the session-end hook as it exits (usually about 0.05 s; at most 4 s if the PC program does not answer); the others run in the background |
 | Optional: a permission hook and turn-end answer hooks | same file | They let a pick on the glasses answer a permission request or a closing question. Setup asks about both in one question, with a risk notice. They do nothing unless you pick on the glasses. The turn-end hooks also add a short note to each new session (SessionStart) that tells Claude how an answer from the glasses arrives, and a guard (PreToolUse and UserPromptSubmit, and PreSkillShellCommand where every Claude Code on the PC is 2.1.332 or later; Claude Code waits for it: about 0.05 to 0.08 s for each command or code run, file edit, connector call and prompt on the Windows PC it was measured on): after an answer or a phrase from the glasses it denies the steps the glasses could not approve in that session until you type in it on the PC |
+| Optional: Tailscale | Where Tailscale puts itself | Asked only when it is not there. On Windows, winget gets Tailscale's official installer; it is not part of our files, and `uninstall` leaves it (remove it under Installed apps) |
 | A Tailscale Serve mapping | Tailscale on this PC | Lets your phone reach `127.0.0.1:4177` through your tailnet, over HTTPS. Reachable only by devices in your own tailnet |
 | A start-up file | Windows: the Startup folder. macOS: `~/Library/LaunchAgents`. Linux: `~/.config/systemd/user` | Starts the PC program when you sign in (on Linux, after the one `systemctl --user enable` command that setup prints). One per PC: it starts one port and data folder. Delete the file to stop that |
 
@@ -308,7 +316,7 @@ Options: `--yes` answers yes to every question, `--lang en|ko` picks the languag
 | No sessions on the glasses | Hooks installed? (`session-pager status`.) A session opened before setup may need a new prompt or a restart. If you use `CLAUDE_CONFIG_DIR`, run setup in a terminal where it is set: setup then changes that folder |
 | Usage shows "no data" on the glasses | The `claude` command must be on the PATH of the account that runs the PC program (on Windows `claude.exe`, or the `claude.cmd` of an npm install) |
 | A request does not offer choices on the glasses | It is on the risky list, approval on the glasses is off, or the permission hook was not installed (run `session-pager setup` again). Answer on the PC or phone |
-| "SessionEnd hook [...] failed" when Claude Code exits | The program folder the hooks run (or node) was moved or deleted; `session-pager status` names the missing file. Run setup again with the `session-pager` of the downloaded folder (it puts the program back and points the hooks at it), or run `uninstall` with it |
+| "SessionEnd hook [...] failed" when Claude Code exits | The program folder the hooks run (or node) was moved or deleted; `session-pager status` names the missing file. Run the line of step 1 of [Set up](#set-up-about-five-minutes) again (it puts the program back and points the hooks at it), or run it with `uninstall` in place of `setup` |
 
 Logs are in the data folder: `bridge.log` (event names and glasses gestures, no session text) and
 `audit.log` (requests that went through the permission hook, and what was picked).
