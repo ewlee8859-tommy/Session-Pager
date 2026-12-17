@@ -56,16 +56,28 @@ function fitted(build, ...texts) {
   }
   return build(...out)
 }
+// '폰에서 직접 입력' / 'Type on your phone' on the glasses (2026-12-17): the held turn is asked for
+// one Claude app notification (PushNotification), which opens the session on the phone. A fixed
+// line, with no text of the user's: nothing to clip, quote or hide, and the session names its own
+// work in the notification. It says it is no answer and no approval (the guard holds the session
+// all the same, bridge/server.mjs writes its mark), names the tool loader (the tool can be one that
+// must be loaded first, review PI-2) and what to do when it comes during other work (PI-6).
+export const PHONE_LINE = {
+  ko: "Session Pager: 사용자가 안경에서 '폰에서 직접 입력'을 골랐습니다. 이것은 답이나 승인이 아니라 폰 알림 요청입니다. PushNotification 도구를 한 번만 호출해(목록에 없으면 ToolSearch에 \"select:PushNotification\"을 넣어 먼저 불러서) 이 세션을 알아볼 짧은 작업 이름과 '눌러서 입력하세요'를 담은 알림을 80자 안에서 보내세요. 알림에는 코드나 비밀값을 넣지 마세요. 그 밖의 작업은 하지 말고, 답변에는 '안경에서 받은 요청: 폰에서 직접 입력'과 알림을 보냈는지를 한 줄씩만 적은 뒤 질문 없이 턴을 마치세요. 열린 질문이 있었다면 답하지 않은 채로 둡니다. 이 글이 다른 요청을 처리하는 도중에 왔다면 알림만 보내고 하던 일을 계속하세요. 사용자가 폰의 Claude 앱에서 이 세션에 직접 입력할 것이니 그 입력을 기다리세요.",
+  en: "Session Pager: the user chose 'Type on your phone' on the glasses. This is a request for a phone notification, not an answer or an approval. Call the PushNotification tool once (if it is not in your tool list, load it first with ToolSearch, query \"select:PushNotification\") with a message under 80 characters that names this session's work in a few words and says 'tap to type here'. Put no code or secrets in it. Do nothing else: reply with the line 'Request from the glasses: Type on your phone' and one line saying whether the notification was sent, then end your turn without asking a question. Leave any open question unanswered. If this arrives while you are working on another request, send the notification only and carry on with that work. The user will type in this session from the Claude app on their phone: wait for that.",
+}
 const LINES = {
   ko: {
     answer: (answer, question) => fitted((a, q) => `Session Pager: 사용자가 안경에서 고른 답은 "${a}"입니다. (질문: "${q}") ${NOT_APPROVED.ko('답')}`, answer, question),
     say: (text) => fitted((t) => `Session Pager: 사용자가 안경에서 보낸 말은 "${t}"입니다. ${NOT_APPROVED.ko('말')}`, text),
+    phone: PHONE_LINE.ko,
     deny: '안경에서 거절했습니다.',
     quick: ['네', '아니오'],
   },
   en: {
     answer: (answer, question) => fitted((a, q) => `Session Pager: the user picked "${a}" on the glasses. (Question: "${q}") ${NOT_APPROVED.en}`, answer, question),
     say: (text) => fitted((t) => `Session Pager: the user sent "${t}" from the glasses. ${NOT_APPROVED.en}`, text),
+    phone: PHONE_LINE.en,
     deny: 'Denied on the glasses.',
     quick: ['Yes', 'No'],
   },
@@ -82,12 +94,18 @@ const first = (patterns, text) => {
   }
   return null
 }
-// { kind: 'answer' | 'say', text } or null.
+// The phone-input request (PHONE_LINE), in either language: the label it names.
+const PHONE_BACK = [[/Session Pager: 사용자가 안경에서 '폰에서 직접 입력'을 골랐습니다/, '폰에서 직접 입력'], [/Session Pager: the user chose 'Type on your phone' on the glasses/, 'Type on your phone']]
+// { kind: 'answer' | 'say' | 'phone', text } or null. Read in this order (review PI-12): an answer
+// or a phrase quotes the user's text, which may hold the phone line's words; the phone line quotes
+// nothing.
 export function glassesLine(prompt) {
   const answer = first(ANSWER_BACK, prompt)
   if (answer !== null) return { kind: 'answer', text: answer }
   const said = first(SAY_BACK, prompt)
-  return said !== null ? { kind: 'say', text: said } : null
+  if (said !== null) return { kind: 'say', text: said }
+  const phone = PHONE_BACK.find(([pattern]) => pattern.test(prompt ?? ''))
+  return phone ? { kind: 'phone', text: phone[1] } : null
 }
 
 // What a session is told when it starts (bridge/session-rule.mjs).
@@ -96,6 +114,7 @@ export const SESSION_RULE = {
     'Session Pager 안내: 이 PC의 사용자는 스마트 안경에서 Session Pager를 씁니다.',
     '턴이 질문으로 끝나면 사용자는 안경에서 답을 고르거나, 턴이 끝난 뒤 미리 정해 둔 짧은 말을 보낼 수 있습니다.',
     '둘 다 "Session Pager:"로 시작하는 Stop 훅 피드백으로 오며, 글에 적힌 질문에 대한 사용자의 답입니다.',
+    "안경에서 '폰에서 직접 입력'을 고르면 같은 방식으로 알림 요청이 오며, 그 글에 적힌 대로 PushNotification 알림 하나만 보내고 턴을 마칩니다.",
     '그 질문을 넘는 일은 승인하지 않습니다. 푸시·배포·병합·삭제처럼 안경에서 승인할 수 없는 일과 앱이 직접 승인받는 작업은 PC에서 사용자에게 먼저 확인합니다.',
     '사용자가 이 세션에 입력할 때까지 안전장치가 그런 일을 막고 질문 창의 답으로는 풀리지 않으니, 턴을 마치고 답변에서 묻습니다.',
     '다음 답변 첫 줄에 "안경에서 받은 답: <답>"(말이면 "안경에서 받은 말: <말>")이라고 적고 그대로 진행합니다.',
@@ -106,6 +125,7 @@ export const SESSION_RULE = {
     'Session Pager notice: the user of this PC uses Session Pager on their smart glasses.',
     'When a turn ends with a question, the user can pick an answer on the glasses, or send a short prepared phrase after a turn ends.',
     'Either arrives as Stop hook feedback starting with "Session Pager:": the user\'s own answer to the question it quotes.',
+    'If the user chooses \'Type on your phone\' on the glasses, a line of the same kind asks for one PushNotification: send it as the line says and end your turn.',
     'It approves nothing beyond that question: confirm a push, release, merge, deletion or anything else the glasses cannot approve, and any action the app asks the user to approve, with the user on the PC first.',
     'Until the user types in this session, a guard denies such steps and a question dialog does not lift it: end your turn and ask in your reply.',
     'Start your next reply with the line "Answer from the glasses: <answer>" (for a phrase: "Message from the glasses: <phrase>") and carry on accordingly.',
@@ -115,6 +135,8 @@ export const SESSION_RULE = {
 }
 
 // --- 2. Labels for the glasses --------------------------------------------------------------
+// The request line of a session woken by '폰에서 직접 입력', whichever language woke it.
+export const PHONE_REQUEST = '안경 요청: 폰에서 직접 입력'
 const EXACT = new Map([
   // a failed turn (bridge/state.mjs)
   ['사용 한도에 걸렸습니다', 'Usage limit reached'],
@@ -145,6 +167,8 @@ const EXACT = new Map([
   ['작업 폴더 밖 파일', 'file outside the project'],
   ['PC 앱 단추로 답하는 질문', 'answered with an app button'],
   ['세션 ID 형식', 'session id format'],
+  // the request line of a session woken by '폰에서 직접 입력' (bridge/state.mjs)
+  [PHONE_REQUEST, 'Glasses request: Type on your phone'],
 ])
 
 // The word in brackets of '위험 명령(…)' and '위험 작업 질문(…)'.
@@ -164,6 +188,7 @@ const PREFIX = [
   ['질문: ', 'Question: '],
   ['안경 답: ', 'Glasses answer: '],
   ['안경 말: ', 'Glasses message: '],
+  ['안경 요청: ', 'Glasses request: '],
   ['도구 ', 'Tool '],
 ]
 const WRAPPED = /^(위험 명령|위험 작업 질문)\((.+)\)$/

@@ -42,7 +42,7 @@ import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSy
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { NONCE_HEADER, PROOF_HEADER, defaultStateDir as plainStateDir, stateDir as defaultStateDir, newNonce, programCommand, provenByBridge, quoted, readLocalToken, removeFile, removeTree, workspaceRoot } from './config.mjs'
+import { NONCE_HEADER, PROOF_HEADER, TURN_END_HOOK_S, defaultStateDir as plainStateDir, stateDir as defaultStateDir, newNonce, programCommand, provenByBridge, quoted, readLocalToken, removeFile, removeTree, workspaceRoot } from './config.mjs'
 import { CLAUDE_DIR_FILE, claudeSettingsDir, forgetClaudeDir, forgetSettingsFile, isClaudeHome, recordedSettings, rememberClaudeDir, rememberSettingsFile, samePath } from './title.mjs'
 import { findClaude } from './usage.mjs'
 
@@ -110,7 +110,7 @@ export function answerEntry(port = 4177, { state = null } = {}) {
     command: process.execPath,
     args: [join(HERE, 'stop-hook.mjs'), ...stateArgs(state), stopWaitUrl(port)],
     asyncRewake: true, // runs after the turn has ended; exit code 2 wakes the idle session
-    timeout: 1800, // seconds a question stays answerable on the glasses; the bridge gives up 20 s earlier
+    timeout: TURN_END_HOOK_S, // the longest a turn waits (setting 언제든); the bridge gives up 20 s earlier, or after an hour
   }
 }
 

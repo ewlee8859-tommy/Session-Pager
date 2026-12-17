@@ -60,8 +60,8 @@ export function stateFromArgs(argv, env = process.env) {
 // tightens what an older version left behind. On Windows the user profile's own access
 // rules do this, and chmod changes nothing there.
 export const STATE_FILES = ['key', 'local-token', 'devices.json', 'settings.json', 'state.json', 'approval.json', 'statusline-original.json', 'claude-dir.json',
-  'usage-off.json', 'bridge.log', 'bridge.log.1', 'audit.log', 'audit.log.1']
-export const STATE_FOLDERS = ['backup', 'usage-cwd', 'guard']
+  'usage-off.json', 'revive.json', 'bridge.log', 'bridge.log.1', 'audit.log', 'audit.log.1']
+export const STATE_FOLDERS = ['backup', 'usage-cwd', 'guard', 'revive'] // revive: bridge/revive.mjs, takeTry
 export function keepPrivate(dir) {
   if (process.platform === 'win32') return
   for (const name of STATE_FILES) {
@@ -261,6 +261,9 @@ export const isNonce = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.
 // the bridge out of order; the bridge orders them by this (bridge/state.mjs, applyHook).
 export const AT_HEADER = 'x-aw-at'
 export const hookStart = () => String(performance.timeOrigin)
+// The Stop hook asks again (bridge/stop-hook.mjs): the bridge went away while it held the turn, or
+// was not there when the turn ended. Sent with the same input and the same AT_HEADER as before.
+export const AGAIN_HEADER = 'x-aw-again'
 
 export function bridgeProof(token, nonce, body) {
   const digest = createHash('sha256').update(body).digest('hex')
@@ -287,45 +290,58 @@ export function bridgeUrl(args, fallback) {
 // which carries nothing. Resolves with the body of a 200 answer that carries the proof too,
 // else null: nothing there, an error, "no decision", no proof. timeout: ms for all of it (0: none).
 // headers: more headers for the request itself (not for the first one).
-export function askBridge({ port, path, input, dir, timeout = 0, headers: extra = {} }) {
+// detail: resolves with { state, body } instead (the Stop hook, which waits for a bridge that went
+// away: bridge/stop-hook.mjs). state: 'answer' (that body), 'refused' (nothing listens on the port),
+// 'lost' (the request went to the bridge, which had proved itself, and the connection broke before
+// its answer: it stopped or ended while it held it), 'gone' (cut before the request went: the
+// first request reset, or the proven connection closed before the second: maybe a bridge that is
+// stopping), 'other' (no proof on the first request, no answer to it within healthTimeout, or
+// another error there: not this folder's bridge, or not yet), 'none' (anything else: no local
+// token, "no decision", no proof on the answer). healthTimeout: ms for the first request (0: none).
+export function askBridge({ port, path, input, dir, timeout = 0, headers: extra = {}, detail = false, healthTimeout = 0 }) {
+  const result = (body, state) => (detail ? { state, body } : body)
   const token = readLocalToken(dir)
-  if (!token) return Promise.resolve(null)
+  if (!token) return Promise.resolve(result(null, 'none'))
   const agent = new Agent({ keepAlive: true, maxSockets: 1 })
   return new Promise((ok) => {
     let timer = null
-    const done = (value) => {
+    let health = null
+    const done = (value, state = value === null ? 'none' : 'answer') => {
       clearTimeout(timer)
+      clearTimeout(health)
       agent.destroy()
-      ok(value)
+      ok(result(value, state))
     }
     if (timeout) timer = setTimeout(() => done(null), timeout)
     // then(res, body) once the whole answer is in. sameConnection: send only on the connection
-    // the first answer came on.
-    const ask = (method, target, body, nonce, sameConnection, then) => {
+    // the first answer came on. broken(error): the state for an error on the way.
+    const ask = (method, target, body, nonce, sameConnection, then, broken) => {
       const headers = { [NONCE_HEADER]: nonce, ...(body === null ? {} : { ...extra, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }) }
       const req = request({ host: '127.0.0.1', port, path: target, method, agent, headers }, (res) => {
         const parts = []
         res.on('data', (chunk) => parts.push(chunk))
         res.on('end', () => then(res, Buffer.concat(parts)))
-        res.on('error', () => done(null))
+        res.on('error', (error) => done(null, broken(error)))
       })
-      req.on('error', () => done(null))
+      req.on('error', (error) => done(null, broken(error)))
       if (!sameConnection) return void req.end()
       req.on('socket', () => {
         if (req.reusedSocket) return void req.end(body)
         req.destroy()
-        done(null)
+        done(null, 'gone') // the proven connection was closed before this request
       })
     }
     const first = newNonce()
+    if (healthTimeout) health = setTimeout(() => done(null, 'other'), healthTimeout)
     ask('GET', '/health', null, first, false, (res, text) => {
-      if (res.statusCode !== 200 || !provenByBridge(token, first, text, res.headers[PROOF_HEADER])) return done(null)
+      clearTimeout(health)
+      if (res.statusCode !== 200 || !provenByBridge(token, first, text, res.headers[PROOF_HEADER])) return done(null, 'other')
       const second = newNonce()
       setImmediate(() => ask('POST', path, input, second, true, (answer, body) => {
         if (answer.statusCode !== 200 || !body.length) return done(null)
         done(provenByBridge(token, second, body, answer.headers[PROOF_HEADER]) ? body.toString('utf8') : null)
-      }))
-    })
+      }, () => 'lost'))
+    }, (error) => (error?.code === 'ECONNREFUSED' ? 'refused' : error?.code === 'ECONNRESET' ? 'gone' : 'other'))
   })
 }
 
@@ -340,8 +356,15 @@ export const MAX_PHRASES = 8
 export const MAX_PHRASE_CHARS = 40
 export const MAX_PHRASE_BYTES = 57 // a list row holds 63 bytes; "8. " takes three
 export const DONE_HIDE_HOURS = [1, 3, 12]
+// How long a session whose turn ended takes an answer or a phrase from the glasses (owner
+// 2026-12-17: "언제든 깨우는 옵션"): 'hour' or 'any', until the Stop hook's own limit.
+export const SAY_HOLDS = ['hour', 'any']
+// The background Stop hook's limit in seconds (bridge/install.mjs, stop-hook.mjs). Seven days:
+// 'any' holds until the next prompt, a new turn or the session's end, and this is only the
+// backstop. Kept far below the largest timer (about 24.8 days).
+export const TURN_END_HOOK_S = 604_800
 
-const DEFAULTS = { lang: null, say: true, phrases: null, doneHideHours: 12 }
+const DEFAULTS = { lang: null, say: true, phrases: null, doneHideHours: 12, sayHold: 'hour' }
 
 // One phrase as it will be stored, or null when it cannot be a list row.
 export function cleanPhrase(value) {
@@ -368,6 +391,10 @@ export function cleanSettings(patch, risky = () => null) {
   if ('doneHideHours' in patch) {
     if (!DONE_HIDE_HOURS.includes(patch.doneHideHours)) return { ok: false, error: 'doneHideHours' }
     value.doneHideHours = patch.doneHideHours
+  }
+  if ('sayHold' in patch) {
+    if (!SAY_HOLDS.includes(patch.sayHold)) return { ok: false, error: 'sayHold' }
+    value.sayHold = patch.sayHold
   }
   if ('phrases' in patch) {
     if (patch.phrases === null) value.phrases = null // back to the defaults of the language
@@ -399,7 +426,7 @@ export function createSettings(dir) {
   // What the bridge works with: defaults filled in.
   function get() {
     const lang = stored.lang ?? osLang()
-    return { lang, say: stored.say, doneHideHours: stored.doneHideHours, phrases: stored.phrases ?? DEFAULT_PHRASES[lang], customPhrases: stored.phrases !== null }
+    return { lang, say: stored.say, doneHideHours: stored.doneHideHours, sayHold: stored.sayHold, phrases: stored.phrases ?? DEFAULT_PHRASES[lang], customPhrases: stored.phrases !== null }
   }
 
   function set(value) {

@@ -13,9 +13,12 @@
 //                            (for a question answered there, the guard mark goes first)
 //   POST /stop-wait          background Stop hook (local callers only); answers { text } when the
 //                            glasses pick an answer to the turn's closing question, else 204
-//                            (the session's guard mark goes first: bridge/guard-hook.mjs)
+//                            (the session's guard mark goes first: bridge/guard-hook.mjs);
+//                            { again: true } while this program stops: the hook asks the next one
 //   GET  /health             liveness, no data (with the proof below when asked)
 //   GET  /api/snapshot?v=N   session list + usage; waits up to 25 s for a change after version N
+//                            (remoteIds: the Remote Control session of each listed session that
+//                            has one, for the phone page's link; bridge/remote-ids.mjs)
 //   GET  /api/session/<id>   one session with its last answer
 //   POST /api/seen/<id>      mark a finished session as read
 //   POST /api/seen-all       mark every finished session as read
@@ -50,14 +53,15 @@ import { createServer } from 'node:http'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { appSessionsRoot, archivedIds, createAppSessions } from './app-sessions.mjs'
-import { ASK_HOLD_MS, HOLD_MS, createApprovals } from './approvals.mjs'
-import { AT_HEADER, LOCAL_HEADER, LOCAL_TOKEN_FILE, NONCE_HEADER, PROOF_HEADER, VERSION, bridgeProof, cleanSettings, createSettings, isNonce, keepPrivate, stateDir, workspaceRoot,
-  writePrivate } from './config.mjs'
+import { ASK_HOLD_ANY_MS, ASK_HOLD_MS, HOLD_MS, createApprovals } from './approvals.mjs'
+import { AGAIN_HEADER, AT_HEADER, LOCAL_HEADER, LOCAL_TOKEN_FILE, NONCE_HEADER, PROOF_HEADER, TURN_END_HOOK_S, VERSION, bridgeProof, cleanSettings, createSettings, isNonce, keepPrivate,
+  stateDir, workspaceRoot, writePrivate } from './config.mjs'
 import { createDevices } from './devices.mjs'
-import { markName, writeMark } from './guard-hook.mjs'
+import { markName, typedPrompt, writeMark } from './guard-hook.mjs'
 import { AUTH_HEADER, AUTH_VERSION, createChallenges, devSeed, parseAuth, phoneKeyPair, publicKey, verifySignature } from './phone-auth.mjs'
-import { readHistory } from './history.mjs'
+import { readHistory, readTurnEnd } from './history.mjs'
 import { glassesLine, isLang, localizeItems, localizeSession, localizeSnapshot } from './i18n.mjs'
+import { createRemoteIds } from './remote-ids.mjs'
 import { phoneOnlyReason } from './rules.mjs'
 import { createStore } from './state.mjs'
 import { answerLine } from './stop-hook.mjs'
@@ -117,6 +121,14 @@ export const tailscaleLogin = () => tailnetLogin()
 // The wrap_up call's event can still be on its way when the turn's Stop hook asks (Claude Code
 // does not wait for the event hooks): the Stop hook waits this long for it.
 const WRAP_UP_WAIT_MS = 1500
+// '폰에서 직접 입력' (review PI-3, PI-4): a session asked lately is not offered the row again for
+// this long after a result that is no failure; an ask with no result stops counting after
+// PHONE_WAIT_MS; a Stop of the session after the ask waits this long for the PushNotification
+// result its hooks may still be sending.
+export const PHONE_COOLDOWN_MS = 2 * 60_000
+const PHONE_WAIT_MS = 10 * 60_000
+const PHONE_STOP_GRACE_MS = 5000
+const PHONE_TOOL = 'PushNotification' // Claude Code's tool that notifies the Claude app on the phone
 
 // When the hook that sent a request started (bridge/config.mjs, AT_HEADER), or null when it
 // did not say or the time cannot be one (a hook gives up within seconds of starting).
@@ -129,6 +141,13 @@ export function hookAt(req, now = Date.now()) {
 // unknown. A request that says nothing (a caller from before 1.0.0, a test) is ordered as it
 // arrives.
 export const hookTimeBad = (req, now = Date.now()) => Boolean(req.headers[AT_HEADER]) && hookAt(req, now) === null
+// When a Stop hook that asks again started (bridge/stop-hook.mjs: this program restarted while it
+// waited, or was not running when its turn ended), or null when that cannot be one: no longer ago
+// than the hook's own limit (bridge/config.mjs, TURN_END_HOOK_S).
+export function againAt(req, now = Date.now()) {
+  const at = Number(req.headers[AT_HEADER])
+  return req.headers[AT_HEADER] && Number.isFinite(at) && at > now - TURN_END_HOOK_S * 1000 && at < now + 5_000 ? at : null
+}
 
 // The development pairing key lives only on this PC (.state is git-ignored) and in the QR link.
 // An installed bridge has none (`key: null`): phones pair with a code and get their own key.
@@ -201,11 +220,20 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   usageCheck = () => runUsageCommand({ cwd: join(dir, 'usage-cwd'), env: claudeEnv(dir) }), usageEveryMs = USAGE_EVERY_MS, usageEnv = process.env,
   usageVersion = () => claudeVersion({ cwd: join(dir, 'usage-cwd'), env: claudeEnv(dir) }),
   // approvalLogin: async () => the owner's tailnet login; false = no login check (simulator, tests, never with --lan).
-  approvalLogin = tailscaleLogin, approvalHoldMs = HOLD_MS, approvalWatchMs = APPROVAL_WATCH_MS, askHoldMs = ASK_HOLD_MS,
+  approvalLogin = tailscaleLogin, approvalHoldMs = HOLD_MS, approvalWatchMs = APPROVAL_WATCH_MS,
+  // askHoldMs: how long a turn-end question or an open turn is held; null = the setting chosen on
+  // the phone (1시간 or 언제든, bridge/config.mjs SAY_HOLDS).
+  askHoldMs = null,
   // wrapUpWaitMs: how long a Stop hook waits for its turn's wrap_up call when none was noted yet.
   wrapUpWaitMs = WRAP_UP_WAIT_MS,
+  // '폰에서 직접 입력': the cooldown after an ask, how long an ask without a result counts, and how
+  // long a Stop after it waits for the PushNotification result (shorter in tests).
+  phoneCooldownMs = PHONE_COOLDOWN_MS, phoneWaitMs = PHONE_WAIT_MS, phoneGraceMs = PHONE_STOP_GRACE_MS,
   // appSessions: the folder of the desktop app's session records (app-sessions.mjs); null = do not look.
   appSessions = appSessionsRoot(), appEveryMs = APP_EVERY_MS,
+  // claudeSessions: the folders of Claude Code's per-process records (remote-ids.mjs), read every
+  // appEveryMs on every system; null = do not look. Tests pass null: the default reads the real home.
+  claudeSessions = titleRoots.map((root) => join(root, 'sessions')),
   // onStop: called for POST /local/stop (the command-line tool's `stop`); without it that route answers 404.
   onStop = null,
   // hosts: names /api/* also answers under, besides addresses, localhost and *.ts.net.
@@ -214,6 +242,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   keepPrivate(dir)
   const localToken = randomBytes(32).toString('base64url')
   let tokenWritten = false // the hooks read it from the data folder to check the bridge's proof
+  let closing = false // close() has begun: a waiting Stop hook is told to ask the next bridge
   const dumpDir = workspaceRoot() && dump ? dump : null
   const store = createStore(now ? { now } : {})
   const settings = createSettings(dir)
@@ -256,16 +285,19 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     repeats.set(line, seen)
   }
 
-  let saveTimer = null
+  let saveTimer = null // a save is due
+  function saveNow() {
+    clearTimeout(saveTimer)
+    saveTimer = null
+    try {
+      writePrivate(stateFile, JSON.stringify(store.save()))
+    } catch (error) {
+      log(`save failed: ${error.message}`)
+    }
+  }
   function scheduleSave() {
     clearTimeout(saveTimer)
-    saveTimer = setTimeout(() => {
-      try {
-        writePrivate(stateFile, JSON.stringify(store.save()))
-      } catch (error) {
-        log(`save failed: ${error.message}`)
-      }
-    }, 500)
+    saveTimer = setTimeout(saveNow, 500)
   }
 
   const waiters = new Set()
@@ -293,7 +325,8 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     append(auditFile, `${new Date().toISOString()} ${outcome} ${entry.sessionId.slice(0, 8)} ${entry.project} ${where} ${`${entry.summary}${picked}`.replace(/\s+/g, ' ')}\n`)
     log(`${entry.via === 'stop' ? 'turn-end ask' : 'permission'} ${outcome} ${entry.sessionId.slice(0, 8)} ${entry.tool} ${entry.glasses ? 'glasses' : 'phone-only'}`)
   }
-  const approvals = createApprovals({ holdMs: approvalHoldMs, askHoldMs, audit, lang: () => settings.get().lang, onChange: () => {
+  const holdOfSetting = () => (settings.get().sayHold === 'any' ? ASK_HOLD_ANY_MS : ASK_HOLD_MS)
+  const approvals = createApprovals({ holdMs: approvalHoldMs, askHoldMs: askHoldMs ?? holdOfSetting, audit, lang: () => settings.get().lang, onChange: () => {
     store.touch()
     changed()
   } })
@@ -306,6 +339,152 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   // refused when sent: it is not offered on the glasses, and no turn waits for it. It stays stored
   // (the settings page names it) rather than the settings going for one phrase.
   const sendable = () => settings.get().phrases.filter((p) => !askPhoneOnlyReason(p))
+  // session id -> Remote Control id, of listed sessions (refreshRemote). Kept here only, not in the
+  // store: so never in state.json, /api/session or /api/info.
+  let remote = new Map()
+
+  // '폰에서 직접 입력' asks, by session: in memory only, with no id but the session's and no text
+  // (review PI-3, PI-4, PI-8). at: the server time of the ask's 200. outcome: null while no result
+  // is known, then what the session's own events said (bridge.log only: the glasses learn no
+  // result) or that the line never reached it. A tap is a turn of Claude usage and a notification:
+  // a session asked lately is left out of phoneAsk until its result is a failure, or for
+  // phoneCooldownMs after one that is not, and the glasses show that it was asked (phoneAsked).
+  // Two failed asks in a row leave it out until the user types in it. A typed prompt or the
+  // session's end drops the record. A restart of this program forgets the records: the ask in
+  // flight is taken up again from the session's wake (phoneAdopt), but the strikes and the
+  // two-failure exclusion are gone, so such a session is offered again.
+  // wakeAt: when the hook of the session's wake by the line started (null until seen). endAt: when
+  // the woken turn's end started, as far as known. ends: the session's turn ends that came before
+  // the wake's own event ({ at, failed }), sorted out when it comes (review2 PC-1).
+  const phoneAsks = new Map() // session id -> { at, outcome, doneAt, strikes, excluded, timer, grace, wakeAt, endAt, ends }
+  const PHONE_FAILED = new Set(['push not sent', 'push failed', 'no push']) // count toward the two
+  const PHONE_DONE = new Set(['push sent', 'push result unknown']) // the cooldown runs after these
+  // Any other result ('turn failed', 'no result', 'not delivered', 'moved on') is no strike and
+  // starts no cooldown: the row comes back at once.
+  const newAsk = (at, strikes = 0) => ({ at, outcome: null, doneAt: null, strikes, excluded: false, timer: null, grace: null, wakeAt: null, endAt: null, ends: [] })
+  // Why a session cannot ask now: null, 'recent' (asked lately) or 'failing' (two failures in a row).
+  function phoneBlock(id, t = Date.now()) {
+    const ask = phoneAsks.get(id)
+    if (!ask) return null
+    if (ask.excluded) return 'failing'
+    if (ask.outcome === null ? t - ask.at < phoneWaitMs : PHONE_DONE.has(ask.outcome) && t - ask.doneAt < phoneCooldownMs) return 'recent'
+    return null
+  }
+  // The list changes when a block ends: the row comes back on the glasses.
+  function phoneTimer(id, ask) {
+    clearTimeout(ask.timer)
+    const until = ask.outcome === null ? ask.at + phoneWaitMs : PHONE_DONE.has(ask.outcome) ? ask.doneAt + phoneCooldownMs : null
+    if (until === null) return
+    ask.timer = setTimeout(() => {
+      if (phoneAsks.get(id) !== ask) return
+      if (ask.outcome === null) return phoneResult(id, 'no result', `no result in ${phoneWaitMs / 60_000} min`)
+      store.touch()
+      changed()
+    }, Math.max(0, until - Date.now()))
+    ask.timer.unref?.()
+  }
+  function phoneAsked(id) {
+    const was = phoneAsks.get(id)
+    clearTimeout(was?.timer)
+    clearTimeout(was?.grace)
+    const ask = newAsk(Date.now(), was?.strikes ?? 0)
+    phoneAsks.set(id, ask)
+    phoneTimer(id, ask)
+  }
+  // The session woken by the phone line with no record here: this program restarted after the
+  // ask (review2 PC-2). The wake is taken up as the ask, from its hook's start, so the row stays
+  // away until the result as before the restart. Not when the session already went on after it
+  // (a move whose hook started later, so this event came late).
+  function phoneAdopt(id, at) {
+    if (at < (movedOn.get(id)?.at ?? -Infinity)) return
+    const ask = newAsk(at)
+    phoneAsks.set(id, ask)
+    log(`phone-ask ${id.slice(0, 8)} taken up from the session's wake (no record here)`)
+    phoneTimer(id, ask)
+    store.touch()
+    changed()
+  }
+  // The ask's result, once: logged with the session's first 8 characters only.
+  function phoneResult(id, outcome, line = outcome) {
+    const ask = phoneAsks.get(id)
+    if (!ask || ask.outcome !== null) return
+    ask.outcome = outcome
+    ask.doneAt = Date.now()
+    clearTimeout(ask.grace)
+    log(`phone-ask ${id.slice(0, 8)} ${line}`)
+    if (outcome === 'push sent') ask.strikes = 0
+    else if (PHONE_FAILED.has(outcome) && (ask.strikes += 1) >= 2) {
+      ask.excluded = true
+      log(`phone-ask ${id.slice(0, 8)} left out until the user types in the session (${ask.strikes} failed in a row)`)
+    }
+    phoneTimer(id, ask)
+    store.touch()
+    changed()
+  }
+  function phoneDrop(id) {
+    const ask = phoneAsks.get(id)
+    if (!ask) return
+    const blocked = phoneBlock(id)
+    clearTimeout(ask.timer)
+    clearTimeout(ask.grace)
+    phoneAsks.delete(id)
+    if (blocked === null) return
+    store.touch()
+    changed()
+  }
+  // The session's own events after an ask (review PI-4). Event hooks run on their own, so they
+  // can arrive in any order: only events whose hook started after the ask's 200 count, and not a
+  // sub-agent's. The result of PushNotification is read for its two flags only (never its text).
+  // The turn's end counts only for the turn the line woke (review2 PC-1): the first end whose hook
+  // started after the wake's (a prompt that is not typed and carries the phone line). Another
+  // turn of the session (a background task's notice, a scheduled prompt) that ends in between
+  // says nothing. A Stop of the woken turn says 'no push' only when no result came within
+  // phoneGraceMs (its PostToolUse may still be on its way); a StopFailure says 'turn failed'.
+  // With no wake seen (the line went into a running turn), the tool's result still counts, and
+  // otherwise the ask ends as 'no result' after phoneWaitMs.
+  function notePhone(input, at) {
+    const id = typeof input?.session_id === 'string' ? input.session_id : ''
+    const event = input?.hook_event_name
+    const typed = event === 'UserPromptSubmit' && typedPrompt(input.prompt, input.source)
+    const wake = event === 'UserPromptSubmit' && !typed && !input.agent_id && glassesLine(input.prompt)?.kind === 'phone'
+    if (wake && at !== null && id && !phoneAsks.has(id)) phoneAdopt(id, at)
+    const ask = phoneAsks.get(id)
+    if (!ask) return
+    if (event === 'SessionEnd' || typed) return phoneDrop(id)
+    if (ask.outcome !== null || at === null || at < ask.at || input.agent_id) return
+    if ((event === 'PostToolUse' || event === 'PostToolUseFailure') && input.tool_name === PHONE_TOOL) {
+      if (event === 'PostToolUseFailure') return phoneResult(id, 'push failed')
+      const result = input.tool_response
+      const flags = result && typeof result === 'object' && typeof result.pushSent === 'boolean' && typeof result.localSent === 'boolean'
+      if (!flags) return phoneResult(id, 'push result unknown')
+      return phoneResult(id, result.pushSent ? 'push sent' : 'push not sent', `push pushSent=${result.pushSent} localSent=${result.localSent}`)
+    }
+    if (wake && ask.wakeAt === null) {
+      ask.wakeAt = at
+      // Ends that arrived before the wake's own event: the first that started after it is the
+      // woken turn's.
+      const ends = ask.ends.sort((a, b) => a.at - b.at)
+      ask.ends = []
+      for (const end of ends) phoneEnd(id, ask, end)
+      return
+    }
+    if (event !== 'Stop' && event !== 'StopFailure') return
+    const end = { at, failed: event === 'StopFailure' }
+    if (ask.wakeAt !== null) return phoneEnd(id, ask, end)
+    ask.ends.push(end)
+    if (ask.ends.length > 8) ask.ends.shift() // (a few at most: one turn of the session ends at a time)
+  }
+  // A turn end of the session once the wake is known: only the woken turn's (the first that
+  // started after the wake) gives a result.
+  function phoneEnd(id, ask, end) {
+    if (ask.outcome !== null || end.at < ask.wakeAt || (ask.endAt !== null && end.at >= ask.endAt)) return
+    ask.endAt = end.at
+    if (end.failed) return phoneResult(id, 'turn failed')
+    if (ask.grace) return
+    ask.grace = setTimeout(() => phoneResult(id, 'no push', 'turn ended without a push'), phoneGraceMs)
+    ask.grace.unref?.()
+  }
+
   function snapshot() {
     const snap = store.snapshot()
     const current = settings.get()
@@ -323,7 +502,19 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     // goes to a later turn.
     const say = glassesApproval && current.say
     const endIds = say ? Object.fromEntries(snap.sessions.filter((s) => turnEnds.has(s.id)).map((s) => [s.id, turnEnds.get(s.id).id])) : {}
-    return { ...snap, approvals: list, glassesApproval, lang: current.lang, say, phrases: say ? sendable() : [], sayable: say ? approvals.sayable() : [], sayIds: say ? approvals.sayIds() : {}, endIds }
+    // remoteIds: the Remote Control session of each listed session that has one, {} when none is
+    // known. Always there: it tells the phone page this PC can say (PC programs from 1.2.0 on).
+    const remoteIds = Object.fromEntries(snap.sessions.flatMap((s) => (remote.has(s.id) ? [[s.id, remote.get(s.id)]] : [])))
+    // phoneAsk: the held turns that can ask for phone input ('폰에서 직접 입력'): their session has a
+    // Remote Control id and was not asked lately. phoneAsked: when the listed sessions that were
+    // asked lately were (the glasses show '폰 알림 요청함 · n분 전'). Always there: they tell the
+    // glasses this PC can ask (PC programs from 1.2.0 on). No phone paired: nothing can ask.
+    const t = Date.now()
+    const canAsk = say && phonePaired()
+    const phoneAsk = canAsk ? approvals.sayable().filter((id) => remote.has(id) && phoneBlock(id, t) === null) : []
+    const phoneAskedAt = canAsk ? Object.fromEntries(snap.sessions.flatMap((s) => (phoneBlock(s.id, t) === 'recent' ? [[s.id, phoneAsks.get(s.id).at]] : []))) : {}
+    return { ...snap, approvals: list, glassesApproval, lang: current.lang, say, phrases: say ? sendable() : [], sayable: say ? approvals.sayable() : [], sayIds: say ? approvals.sayIds() : {}, endIds,
+      remoteIds, phoneAsk, phoneAsked: phoneAskedAt }
   }
   const hiddenCount = () => {
     const snap = store.snapshot()
@@ -440,6 +631,33 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     return asked
   }
 
+  // A Stop hook that asks again (bridge/stop-hook.mjs): this program restarted while the hook
+  // waited, or was not running when the turn ended. What the old program knew is gone and events of
+  // the time between may be missing, so the turn is held again only when what lasts says the session
+  // has not gone on since the turn ended: its record here (state.json) is there and names no prompt
+  // that started after the Stop hook did, none came here since, a Claude Code process that runs now
+  // still has this session (its record, bridge/remote-ids.mjs: not after /clear, a resume into
+  // another conversation or quitting, whose SessionEnd may have come while no bridge ran; a PC whose
+  // Claude Code keeps no such records is not asked), and its transcript has nothing after the turn's
+  // last answer that the user or a notice put in, nor more of its own writing (bridge/history.mjs,
+  // turnAfter). When in doubt it is not held: a turn not held again only takes no answer or phrase,
+  // while one held wrongly could wake a session that has gone on.
+  // { why }: why it is not held again, null when it is. wrapUp: the turn's "next step" question
+  // from the transcript (its event went to the old program).
+  async function heldAgain(id, input, turn) {
+    if (turn.at === null) return { why: 'no time' }
+    if (approvals.holdEnds(turn.at) <= Date.now()) return { why: 'its hold time is over' }
+    const prompt = store.promptStart(id)
+    if (prompt === null) return { why: 'session not listed' }
+    if (prompt >= turn.at || movedSince(id, turn)) return { why: 'moved on' }
+    if (remoteRecords.running(id) === false) return { why: 'session not running' }
+    const end = await readTurnEnd(input.transcript_path, turn.at, titleRoots)
+    if (!end) return { why: 'turn end not in the transcript' }
+    if (end.moved) return { why: 'moved on, by the transcript' }
+    if (movedSince(id, turn)) return { why: 'moved on' } // while the transcript was read
+    return { why: null, wrapUp: end.wrapUp ? { ...wrapUpAsk(end.wrapUp), hookAt: null } : null }
+  }
+
   // On by default once the permission hook is installed; the glasses menu turns it off.
   const modeFile = join(dir, 'approval.json')
   let glassesApproval = true
@@ -507,9 +725,39 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
       log(`archived in app ${id.slice(0, 8)}${updated ? ' *' : ''}`)
       noteWrapUp(input)
       approvals.sessionEvent(input)
+      notePhone(input, null) // its phone-input record goes, as with the SessionEnd hook (review2 PC-3)
       titleChecked.delete(id)
       if (updated) changed()
     }
+  }
+
+  // The Remote Control session of each listed session, from Claude Code's own records: a new or
+  // changed one wakes the long polls. The log gets the count only, never an id.
+  // A session that left the list took its id out of the snapshot already (snapshot() names listed
+  // sessions only), and its own event woke the polls: the map then shrinks silently (review PC-2).
+  // One that passed its hide time is told by pruneTimer, as a session without an id is.
+  const remoteRecords = createRemoteIds(claudeSessions ?? [])
+  function refreshRemote() {
+    const snap = store.snapshot()
+    const hideMs = settings.get().doneHideHours * 60 * 60_000
+    const listed = snap.sessions.filter((s) => !hidden(s, snap.now, hideMs))
+    let next
+    try {
+      next = remoteRecords.read(listed.map((s) => s.id))
+    } catch {
+      return logRepeated('remote ids unreadable') // no message: it could quote a record
+    }
+    const listedIds = new Set(listed.map((s) => s.id))
+    const shown = new Map([...remote].filter(([id]) => listedIds.has(id)))
+    const same = next.size === shown.size && [...next].every(([id, value]) => shown.get(id) === value)
+    if (same) {
+      remote = next
+      return
+    }
+    if (next.size !== shown.size) log(`remote ids ${next.size}/${listed.length}`)
+    remote = next
+    store.touch()
+    changed()
   }
 
   // Plan usage while the glasses watch: right after they connect, then every usageEveryMs
@@ -600,7 +848,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     return {
       app: 'session-pager', version: VERSION, lang: current.lang, say: current.say, phrases: current.phrases, customPhrases: current.customPhrases,
       refusedPhrases: current.phrases.filter((p) => askPhoneOnlyReason(p)),
-      doneHideHours: current.doneHideHours, glassesApproval, owner: fromOwner(req), loginKnown: approvalLogin === false || ownerLogin !== null,
+      doneHideHours: current.doneHideHours, sayHold: current.sayHold, glassesApproval, owner: fromOwner(req), loginKnown: approvalLogin === false || ownerLogin !== null,
       device: device ? { id: device.id, name: device.name } : null, devices: devices.list().length,
     }
   }
@@ -708,6 +956,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         if (path === '/hook') {
           noteWrapUp(input, at, hookTimeBad(req))
           approvals.sessionEvent(input, at) // the session moved on: its pending requests are over
+          notePhone(input, at)
           void lookUpTitle(input)
         }
         // Empty 2xx body = no decision: the session carries on exactly as without the hook.
@@ -767,7 +1016,9 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
       // The background Stop hook (bridge/stop-hook.mjs) waits here when its turn ended with a
       // question. 200 { text } = the owner's pick on the glasses (the hook wakes the session with
       // it); 204 = nothing to do. Unlike a permission request, nothing on the PC waits for this,
-      // so the question is kept even while the glasses are away.
+      // so the question is kept even while the glasses are away. 200 { again: true }: this program
+      // is stopping (a restart, an update): the hook asks the next one, which holds the turn again
+      // only if the session has not gone on (heldAgain).
       if (req.method === 'POST' && path === '/stop-wait') {
         if (!localOnly(req)) return send(res, 403, { error: 'local JSON only' })
         if (!tokenWritten) {
@@ -792,7 +1043,21 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           log('stop-wait a session id that cannot name a guard mark: nothing')
           return none()
         }
-        const turn = { at: hookAt(req), seq: moveSeq, bad: hookTimeBad(req) }
+        const later = () => {
+          log(`stop-wait ${short} to ask again: this program is stopping`)
+          send(res, 200, { again: true })
+        }
+        if (closing) return later()
+        // A Stop hook that asks again (bridge/stop-hook.mjs) says when it started, however long ago.
+        const again = req.headers[AGAIN_HEADER] === '1'
+        if (again) log(`stop-wait ${short} asked again after a restart`)
+        // With no time that can be its turn's, it is no turn: it touches no other turn of the session.
+        const againTime = again ? againAt(req) : null
+        if (again && againTime === null) {
+          log(`stop-wait ${short} not held again (no time)`)
+          return none()
+        }
+        const turn = again ? { at: againTime, seq: moveSeq, bad: false } : { at: hookAt(req), seq: moveSeq, bad: hookTimeBad(req) }
         const at = turn.at
         // Two Stop hooks of one session close together: only the newest turn may ask.
         const newest = stopTurns.get(id)
@@ -801,6 +1066,26 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           return none()
         }
         keepNewest(stopTurns, id, turn)
+        const ours = () => stopTurns.get(id) === turn
+        res.on('close', () => {
+          if (ours()) stopTurns.delete(id)
+        })
+        // Asked again: held again only when nothing says the session went on since (heldAgain). Its
+        // "next step" question then comes from the transcript.
+        let wrapUp = null
+        if (again) {
+          const checked = await heldAgain(id, input, turn)
+          if (res.destroyed) return
+          if (closing) return later()
+          const why = checked.why ?? (ours() ? null : 'a newer turn ended')
+          if (why) {
+            // Its turn ended after whatever this session still has held here.
+            if (ours()) approvals.endAsks(id, 'new turn ended')
+            log(`stop-wait ${short} not held again (${why})`)
+            return none()
+          }
+          wrapUp = checked.wrapUp
+        }
         // The order of this turn's end and the session's last move cannot be told: a time one of
         // their hooks gave could not be one (review 14). A queued next prompt may have come first,
         // so this end is not named and takes no phrase; a question keeps only its own options.
@@ -812,12 +1097,13 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         // made again by a late older move). Decided once: a move that comes during the wait for
         // the wrap_up does not make the order known again (review 16: the end was then held
         // without being named). A Stop hook that says no time is ordered as it arrives: after all
-        // the old bridge got.
+        // the old bridge got. One that asks again and passed heldAgain is known to come after all
+        // the session did before this bridge started.
         let unknownOrder = false
         const unordered = () => {
           if (unknownOrder) return true
           const moved = movedOn.get(id)
-          unknownOrder = turn.bad || (turn.at !== null && turn.at < startedAt) || (moved ? moved.bad === moved.seq : movesLost) || droppedSince(turn)
+          unknownOrder = turn.bad || (turn.at !== null && turn.at < startedAt && !again) || (moved ? moved.bad === moved.seq : movesLost) || droppedSince(turn)
           return unknownOrder
         }
         // This turn has ended, whatever is decided below: the glasses bind 할 일 to this id. Not
@@ -827,14 +1113,11 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           keepNewest(turnEnds, id, { id: endId, at })
           changed()
         }
-        const ours = () => stopTurns.get(id) === turn
-        res.on('close', () => {
-          if (ours()) stopTurns.delete(id)
-        })
-        const wrapUp = await takeWrapUp(id, turn, ours)
+        if (!again) wrapUp = await takeWrapUp(id, turn, ours)
         if (res.destroyed) return
         const asked = turnEndQuestion(input, wrapUp, settings.get().lang)
         await refreshLogin()
+        if (closing) return later()
         // While this hook waited: a newer turn's Stop hook took over, or the session went on (its
         // next prompt, its end, a failed turn). Then this turn's question is no longer open.
         if (!ours()) {
@@ -882,7 +1165,10 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           log(`stop-wait ${short} ${off ? `left to the PC (${off})` : `no question, no phrase (${noPhrase})${leftToPc}`}`)
           return none()
         }
-        const { entry, wait } = question ? approvals.addAsk(input, question, { hookAt: at, noSay: unordered() ? '순서를 알 수 없는 턴 끝' : null, id: endId }) : approvals.addOpen(input, { hookAt: at, id: endId })
+        // Held again: its hold runs from when the turn ended, as before the restart.
+        const since = again ? at : null
+        const { entry, wait } = question ? approvals.addAsk(input, question, { hookAt: at, noSay: unordered() ? '순서를 알 수 없는 턴 끝' : null, id: endId, since })
+          : approvals.addOpen(input, { hookAt: at, id: endId, since })
         if (question) audit('requested', entry)
         else log(`stop-wait ${short} open for a phrase${leftToPc}`)
         // The hook went away first (its own timeout, or the session closed): nothing left to pick.
@@ -890,19 +1176,33 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           if (!res.writableEnded) approvals.release(entry.id, 'hook ended')
         })
         const output = await wait
-        if (res.destroyed) return
-        if (!output) return none()
+        // The request for phone input: the glasses got their 200 when it was picked. When it does
+        // not reach the session after all, that is its result (review PI-5).
+        const kind = output ? (glassesLine(output.text)?.kind ?? 'answer') : null
+        const lost = (why) => {
+          if (kind === 'phone') phoneResult(id, 'not delivered', `not delivered (${why})`)
+        }
+        if (res.destroyed) return lost('the hook went away')
+        if (!output) return closing ? later() : none()
         // A line the Stop hook would not pass on (bridge/i18n.mjs builds none: one line within
         // MAX_LINE) reaches no session, so it leaves no mark.
         if (answerLine(output) === null) {
           log(`stop-wait ${short} a line the Stop hook would not pass on: nothing`)
+          lost('a line the Stop hook would not pass on')
+          return none()
+        }
+        // The session went on before the request could wake it: the request does not cut into the
+        // work it does now (review PI-6). The line also says so, for a move that is not known here yet.
+        if (kind === 'phone' && movedSince(id, turn)) {
+          phoneResult(id, 'moved on', 'session moved on')
           return none()
         }
         // From here until the user types in this session, the guard (bridge/guard-hook.mjs) denies
         // what the glasses could not approve as a command. The mark goes first; without it the
         // session would go on with the answer unguarded, so it gets nothing.
-        if (!writeMark(dir, id, glassesLine(output.text)?.kind ?? 'answer')) {
+        if (!writeMark(dir, id, kind)) {
           log(`stop-wait ${short} the guard mark could not be written: nothing`)
+          lost('no guard mark')
           return none()
         }
         return send(res, 200, output)
@@ -1076,6 +1376,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
             if (!checked.ok) return send(res, 400, { error: checked.error, detail: checked.detail })
             settings.set(checked.value)
             log(`settings changed: ${Object.keys(checked.value).join(', ') || 'nothing'}`)
+            if ('sayHold' in checked.value) approvals.rehold()
             if (checked.value.say === false) approvals.releaseHeld('phrases turned off', { asks: false, open: true })
             else if (!sendable().length) approvals.releaseHeld('no phrases', { asks: false, open: true })
             store.touch()
@@ -1086,6 +1387,32 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
             const sessionId = path.slice('/api/say/'.length)
             if (!/^[\w-]{1,80}$/.test(sessionId)) return send(res, 404, { error: 'not found' })
             const current = settings.get()
+            // '폰에서 직접 입력': no text, a fixed line; only a session with a Remote Control id (the
+            // notification reaches the phone only through it).
+            // Asked lately (or failed twice in a row): 409 'recent' or 'failing' (review PI-3, PI-8).
+            if (body.phone !== undefined) {
+              if (body.phone !== true || body.text !== undefined) return send(res, 400, { error: 'phone' })
+              if (!glassesApproval || !current.say) return send(res, 409, { error: 'off' })
+              if (!remote.has(sessionId)) {
+                log(`phone-ask 409 ${sessionId.slice(0, 8)} no remote`)
+                return send(res, 409, { error: 'no remote' })
+              }
+              const blocked = phoneBlock(sessionId)
+              if (blocked) {
+                log(`phone-ask 409 ${sessionId.slice(0, 8)} ${blocked}`)
+                return send(res, 409, { error: blocked })
+              }
+              if (body.entry !== undefined && (typeof body.entry !== 'string' || !/^[\w-]{1,40}$/.test(body.entry))) return send(res, 400, { error: 'entry' })
+              const asked = approvals.say(sessionId, null, body.entry ?? null, { phone: true })
+              log(`phone-ask ${asked.status} ${sessionId.slice(0, 8)}`)
+              if (asked.status !== 200) return send(res, asked.status, { error: asked.error })
+              phoneAsked(sessionId)
+              turnGoesOn(sessionId)
+              store.wake(sessionId)
+              store.touch()
+              changed()
+              return send(res, 200, { ok: true })
+            }
             if (!glassesApproval || !current.say) return send(res, 409, { error: 'off' })
             // Only a phrase the owner stored on the settings page: the phone sends no free text.
             if (typeof body.text !== 'string' || !current.phrases.includes(body.text)) return send(res, 400, { error: 'phrase' })
@@ -1166,6 +1493,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   }, 10 * 60 * 1000)
   const deviceTimer = setInterval(() => devices.flush(), 60_000)
   const appTimer = appSessions ? setInterval(dropArchived, appEveryMs) : null
+  const remoteTimer = claudeSessions?.length ? setInterval(refreshRemote, appEveryMs) : null
 
   try {
     await new Promise((ok, fail) => {
@@ -1176,6 +1504,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     clearInterval(pruneTimer) // e.g. EADDRINUSE: leave nothing running
     clearInterval(deviceTimer)
     clearInterval(appTimer)
+    clearInterval(remoteTimer)
     clearInterval(usageTimer)
     clearInterval(heldTimer)
     throw error
@@ -1191,6 +1520,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   log(`bridge listening on http://127.0.0.1:${actualPort}`)
   if (devices.dropped()) log(`forgot ${devices.dropped()} phone(s) paired by an older version: pair them again`)
   if (appSessions) dropArchived() // sessions archived while the bridge was off
+  if (remoteTimer) refreshRemote()
 
   return {
     port: actualPort,
@@ -1211,10 +1541,21 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
       clearInterval(deviceTimer)
       devices.flush()
       clearInterval(appTimer)
+      clearInterval(remoteTimer)
       clearInterval(usageTimer)
       clearInterval(heldTimer)
-      approvals.close() // every waiting hook gets "no decision"
-      clearTimeout(saveTimer)
+      // Every waiting Stop hook is told to ask the next bridge (bridge/stop-hook.mjs); every other
+      // waiting hook gets "no decision".
+      closing = true
+      for (const waiter of [...wrapUpWaiters.values()]) waiter.resolve()
+      approvals.close()
+      for (const ask of phoneAsks.values()) {
+        clearTimeout(ask.timer)
+        clearTimeout(ask.grace)
+      }
+      // A save still due is made now: the next bridge reads what this one last knew (a turn held
+      // again checks the session's last prompt in it: heldAgain).
+      if (saveTimer) saveNow()
       for (const w of waiters) w(snapshot())
       waiters.clear()
       await new Promise((ok) => server.close(ok))

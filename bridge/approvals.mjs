@@ -11,9 +11,13 @@ import { randomBytes } from 'node:crypto'
 import { clip, projectName, redact, toolSummary } from './state.mjs'
 import { lines } from './i18n.mjs'
 import { answerText, sayText } from './turn-ask.mjs'
+import { TURN_END_HOOK_S } from './config.mjs'
 
 export const HOLD_MS = 290_000 // the hook's own timeout is 300 s (bridge/install.mjs)
-export const ASK_HOLD_MS = 1_780_000 // a turn-end question: the Stop hook's timeout is 1800 s
+// A turn-end question or an open turn: an hour (the setting 'hour', bridge/config.mjs SAY_HOLDS), or
+// up to the Stop hook's own limit ('any'). The hook would end 10 s before it, the bridge 20 s.
+export const ASK_HOLD_MS = 3_580_000
+export const ASK_HOLD_ANY_MS = TURN_END_HOOK_S * 1000 - 20_000
 export const MAX_DETAIL = 1500 // the glasses page through all of it before the choices appear
 
 const firstLines = (text, max) => clip(redact(String(text ?? '').replace(/\r\n?/g, '\n').trim()), max)
@@ -47,7 +51,10 @@ export function hookOutput(decision) {
 }
 
 // lang: () => 'ko' | 'en', the language of the lines a session reads (bridge/i18n.mjs).
+// askHoldMs: how long a turn-end question or an open turn is held, or a function giving it now
+// (the bridge reads the setting; rehold() applies a change to what is held).
 export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = ASK_HOLD_MS, audit = () => {}, onChange = () => {}, lang = () => 'ko' } = {}) {
+  const askHold = () => (typeof askHoldMs === 'function' ? askHoldMs() : askHoldMs)
   const pending = new Map()
   // A turn-end entry takes the id its turn's end was given (bridge/server.mjs, turnEnds), so the
   // glasses can tell the turn they showed from a later one.
@@ -86,10 +93,17 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
     return { entry, wait }
   }
 
+  // When a turn that ended at `at` stops taking an answer or a phrase (the hold time now).
+  const holdEnds = (at) => at + askHold()
+  // A held turn's timer: its hold runs from `entry.at`, at once when that time has passed.
+  const holdTimer = (entry) => setTimeout(() => release(entry.id, 'expired'), Math.max(0, holdEnds(entry.at) - now()))
+
   // Adds what a session asked when its turn ended: one question, one pick. `wait` resolves with
   // { text } (the line that wakes the session) or null. An older question of the same session
   // is over: only the newest turn's question can still be answered.
-  function addAsk(input, { question, detail = '', options = [] }, { hookAt = null, noSay = null, id: wanted = null } = {}) {
+  // since: when the turn ended, for a turn held again after a restart (bridge/server.mjs): its hold
+  // runs from then, as it did before. Else from now.
+  function addAsk(input, { question, detail = '', options = [] }, { hookAt = null, noSay = null, id: wanted = null, since = null } = {}) {
     const sessionId = String(input?.session_id ?? '')
     endAsks(sessionId, 'new turn ended')
     const id = newId(wanted)
@@ -104,7 +118,7 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
       summary: clip(`질문: ${firstLines(question, 200)}`, 120),
       detail: firstLines(detail, MAX_DETAIL),
       questions: [{ question: firstLines(question, 200), header: '', options: labels.map((label) => ({ label: firstLines(label, 60), description: '' })) }],
-      at: now(),
+      at: typeof since === 'number' ? since : now(),
       glasses: true,
       reason: '',
       input: { question: String(question), options: labels },
@@ -116,8 +130,8 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
     let settle
     const wait = new Promise((ok) => (settle = ok))
     entry.settle = settle
-    entry.timer = setTimeout(() => release(id, 'expired'), askHoldMs)
     pending.set(id, entry)
+    entry.timer = holdTimer(entry)
     onChange()
     return { entry, wait }
   }
@@ -125,34 +139,53 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
   // A turn that ended without a question, kept open so a phrase can still be sent to it
   // ("말 보내기"). Not a request: list() leaves it out and nothing is written to the audit log
   // until a phrase is sent. `wait` resolves with { text } or null like a question's.
-  function addOpen(input, { hookAt = null, id: wanted = null } = {}) {
+  function addOpen(input, { hookAt = null, id: wanted = null, since = null } = {}) {
     const sessionId = String(input?.session_id ?? '')
     endAsks(sessionId, 'new turn ended')
     const id = newId(wanted)
     const entry = {
       id, sessionId, project: projectName(input?.cwd), kind: 'open', via: 'stop', tool: 'Stop',
-      summary: '', detail: '', questions: [], at: now(), glasses: true, reason: '', input: {}, toolUseId: '',
+      summary: '', detail: '', questions: [], at: typeof since === 'number' ? since : now(), glasses: true, reason: '', input: {}, toolUseId: '',
       hookAt: typeof hookAt === 'number' ? hookAt : null,
     }
     let settle
     const wait = new Promise((ok) => (settle = ok))
     entry.settle = settle
-    entry.timer = setTimeout(() => release(id, 'expired'), askHoldMs)
     pending.set(id, entry)
+    entry.timer = holdTimer(entry)
     onChange()
     return { entry, wait }
+  }
+
+  // The hold time changed: every held turn now ends that long after it ended, at once if that
+  // time has passed (1시간 chosen while a turn is two hours old).
+  function rehold() {
+    for (const entry of [...pending.values()]) {
+      if (entry.via !== 'stop') continue
+      clearTimeout(entry.timer)
+      const left = entry.at + askHold() - now()
+      if (left <= 0) release(entry.id, 'expired')
+      else entry.timer = setTimeout(() => release(entry.id, 'expired'), left)
+    }
   }
 
   // Sends a phrase to the session's ended turn (an open turn, or one whose question is still
   // waiting: the phrase is then the answer). { status, entry } like decide(). entryId: the turn
   // the glasses showed (its question, or the open turn whose answer was read): a later turn of
   // the session does not take a phrase picked for that one.
+  // phone: '폰에서 직접 입력' instead of a phrase: the turn gets the fixed request line (text is
+  // null) and the audit log 'phone … phone input'.
   const takesPhrase = (e) => e.via === 'stop' && e.glasses && !e.noSay
-  function say(sessionId, text, entryId = null) {
+  function say(sessionId, text, entryId = null, { phone = false } = {}) {
     const entry = entryId === null
       ? [...pending.values()].find((e) => takesPhrase(e) && e.sessionId === sessionId)
       : [pending.get(entryId)].find((e) => e && takesPhrase(e) && e.sessionId === sessionId)
     if (!entry) return { status: 404, error: 'gone' }
+    if (phone) {
+      entry.summary = 'phone input'
+      finish(entry, { text: lines(lang()).phone }, 'phone')
+      return { status: 200, entry }
+    }
     entry.picked = text
     entry.summary = entry.summary || 'say'
     finish(entry, { text: sayText(text, lang()) }, 'said')
@@ -172,7 +205,7 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
     clearTimeout(entry.timer)
     pending.delete(entry.id)
     entry.settle(output)
-    if (entry.kind !== 'open' || outcome === 'said') audit(outcome, entry)
+    if (entry.kind !== 'open' || outcome === 'said' || outcome === 'phone') audit(outcome, entry)
     onChange()
   }
 
@@ -272,5 +305,5 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
     }
   }
 
-  return { add, addAsk, addOpen, say, sayable, sayIds, endAsks, decide, release, releaseHeld, sessionEvent, list, close, size: () => pending.size }
+  return { add, addAsk, addOpen, say, sayable, sayIds, endAsks, rehold, holdEnds, decide, release, releaseHeld, sessionEvent, list, close, size: () => pending.size }
 }

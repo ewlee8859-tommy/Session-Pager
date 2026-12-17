@@ -4,9 +4,13 @@
 // only the end of the file, and only what the user typed and what the session answered in
 // text: no tool input or output, no thinking, no system notices. Credentials are masked the
 // same way as everywhere else.
+// Also, for a turn held again after the bridge restarted (turnAfter): whether the session went on
+// after the turn, and the turn's "next step" call, which the glasses then ask again as before.
+// Nothing of it is kept or logged.
 import { open } from 'node:fs/promises'
 import { clip, plainText, redact } from './state.mjs'
 import { allowedTranscript, claudeRoots } from './title.mjs'
+import { WRAP_UP } from './turn-ask.mjs'
 
 const TAIL_BYTES = 2 * 1024 * 1024
 export const MAX_TURNS = 6
@@ -60,8 +64,9 @@ export function turnsFrom(text, { cut = false, maxTurns = MAX_TURNS } = {}) {
   return items
 }
 
-// The last turns of the transcript at `path`, or null when it may not or cannot be read.
-export async function readHistory(path, roots = claudeRoots()) {
+// The end of the transcript at `path` (up to TAIL_BYTES) and whether its first line may be cut, or
+// null when it may not or cannot be read.
+async function readTail(path, roots) {
   if (!allowedTranscript(path, roots)) return null
   let file
   try {
@@ -70,10 +75,74 @@ export async function readHistory(path, roots = claudeRoots()) {
     const length = Math.min(size, TAIL_BYTES)
     const buffer = Buffer.alloc(length)
     await file.read(buffer, 0, length, size - length)
-    return turnsFrom(buffer.toString('utf8'), { cut: size > length })
+    return { text: buffer.toString('utf8'), cut: size > length }
   } catch {
     return null
   } finally {
     await file?.close()
   }
+}
+
+// The last turns of the transcript at `path`, or null when it may not or cannot be read.
+export async function readHistory(path, roots = claudeRoots()) {
+  const tail = await readTail(path, roots)
+  return tail && turnsFrom(tail.text, { cut: tail.cut })
+}
+
+// A user entry that is no tool's output: what the user typed (a slash command too), or a notice
+// that started a turn (a background task's end, a hook's feedback that woke the session).
+const promptEntry = (entry) => entry.type === 'user' && !(Array.isArray(entry.message?.content) && entry.message.content.some((block) => block?.type === 'tool_result'))
+
+// What the transcript says of a turn whose Stop hook started at `at` (ms), for a turn held again
+// after the bridge restarted (bridge/server.mjs, heldAgain): null when the turn's end is not in the
+// text (no answer written before `at`), else { moved, wrapUp }.
+//   moved   the session went on after the turn's last answer: a prompt or a notice came, or the
+//           session wrote more. Entries the session writes after a turn without going on (tool
+//           output, its own records, the Stop hooks' summary) are not that.
+//   wrapUp  the input of the turn's last "next step" call (bridge/turn-ask.mjs, WRAP_UP), or null.
+// The end is found by time: the last answer written before the hook started (Claude Code writes the
+// answer, then runs the Stop hooks). What came after it is found by place in the file, whatever its
+// time says: a queued prompt can be stamped before the hook's start.
+export function turnAfter(text, at, { cut = false } = {}) {
+  const entries = []
+  const lines = text.split('\n')
+  for (let i = cut ? 1 : 0; i < lines.length; i += 1) {
+    const line = lines[i]
+    if (!line || (!line.includes('"type":"user"') && !line.includes('"type":"assistant"'))) continue
+    let entry
+    try {
+      entry = JSON.parse(line)
+    } catch {
+      continue // a line being written right now
+    }
+    if (entry && (entry.type === 'user' || entry.type === 'assistant') && !entry.isSidechain) entries.push(entry)
+  }
+  let end = -1
+  for (let i = entries.length - 1; i >= 0 && end === -1; i -= 1) {
+    const written = Date.parse(entries[i].timestamp ?? '')
+    if (entries[i].type === 'assistant' && Number.isFinite(written) && written <= at) end = i
+  }
+  if (end === -1) return null
+  const moved = entries.slice(end + 1).some((entry) => entry.type === 'assistant' || promptEntry(entry))
+  // The turn's "next step" call: one made after the last entry the session did not write itself.
+  // Any such entry may have started the turn, isMeta ones too (a peer message or a helper's
+  // hand-back is isMeta with a turnOrigin; older ones may carry none), and a call found across it
+  // would be an earlier turn's question. In 470 calls in this PC's transcripts (2026-12-18) none had
+  // such an entry between it and its turn's last answer, so this loses no question of the turn; a
+  // lost one would only leave the turn open for a phrase.
+  let wrapUp = null
+  for (let i = end; i >= 0 && wrapUp === null; i -= 1) {
+    const entry = entries[i]
+    if (promptEntry(entry)) break
+    const blocks = entry.type === 'assistant' && Array.isArray(entry.message?.content) ? entry.message.content : []
+    const call = blocks.findLast((block) => block?.type === 'tool_use' && block.name === WRAP_UP)
+    if (call) wrapUp = call.input && typeof call.input === 'object' ? call.input : {}
+  }
+  return { moved, wrapUp }
+}
+
+// turnAfter for the transcript at `path`; null when it may not or cannot be read.
+export async function readTurnEnd(path, at, roots = claudeRoots()) {
+  const tail = await readTail(path, roots)
+  return tail && turnAfter(tail.text, at, { cut: tail.cut })
 }

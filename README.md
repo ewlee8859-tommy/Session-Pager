@@ -2,7 +2,8 @@
 
 Session Pager shows your Claude Code sessions on Even Realities G2 glasses: which sessions are
 working, which one waits for you, the last answer, and your plan usage. From the glasses you can
-approve a tool run, answer a question, or send a short phrase to a session whose turn has ended.
+approve a tool run, answer a question, or send a short phrase to a session whose turn has ended,
+or have that session send a notification to the Claude app on your phone, to type there.
 
 This folder is the PC half. It runs on the computer where Claude Code runs and talks only to your
 own phone, over your own Tailscale network. The glasses half is the **Session Pager** plugin in the
@@ -76,7 +77,7 @@ Tailscale itself and the program files, which `--purge` also removes.
 | Optional: a permission hook and turn-end answer hooks | same file | They let a pick on the glasses answer a permission request or a closing question. Setup asks about both in one question, with a risk notice. They do nothing unless you pick on the glasses. The turn-end hooks also add a short note to each new session (SessionStart) that tells Claude how an answer from the glasses arrives, and a guard (PreToolUse and UserPromptSubmit, and PreSkillShellCommand where every Claude Code on the PC is 2.1.332 or later; Claude Code waits for it: about 0.05 to 0.08 s for each command or code run, file edit, connector call and prompt on the Windows PC it was measured on): after an answer or a phrase from the glasses it denies the steps the glasses could not approve in that session until you type in it on the PC |
 | Optional: Tailscale | Where Tailscale puts itself | Asked only when it is not there. On Windows, winget gets Tailscale's official installer; it is not part of our files, and `uninstall` leaves it (remove it under Installed apps) |
 | A Tailscale Serve mapping | Tailscale on this PC | Lets your phone reach `127.0.0.1:4177` through your tailnet, over HTTPS. Reachable only by devices in your own tailnet |
-| A start-up file | Windows: the Startup folder. macOS: `~/Library/LaunchAgents`. Linux: `~/.config/systemd/user` | Starts the PC program when you sign in (on Linux, after the one `systemctl --user enable` command that setup prints). One per PC: it starts one port and data folder. Delete the file to stop that |
+| A start-up file | Windows: the Startup folder. macOS: `~/Library/LaunchAgents`. Linux: `~/.config/systemd/user` | Starts the PC program when you sign in (on Linux, after the one `systemctl --user enable` command that setup prints). One per PC: it starts one port and data folder. Delete the file to stop that. On Windows, while this file is on, a PC program that has stopped by itself is started again the next time Claude Code is used (one stopped with `session-pager stop` or Ctrl+C stays off) |
 
 A session that was already open may not show on the glasses until its next prompt, or until it
 is restarted.
@@ -91,16 +92,24 @@ is restarted.
 - **A request** (a tool wants permission, or a question with choices): read it, tap, then scroll
   to a choice and tap. Double tap leaves without answering; the dialog on the PC stays open, so
   you can answer there too. A question that ended a turn also lists your quick phrases after its
-  choices; picking one sends that phrase in place of an answer.
+  choices; picking one sends that phrase in place of an answer. For a session with Remote Control
+  on, *Type on your phone* comes between the choices and the phrases (see
+  [Type into a session from your phone](#type-into-a-session-from-your-phone-claude-remote-control)).
 - **After an answer**: tap on its last page for your quick phrases (when the session takes one) and *Read earlier turns*.
-  A session whose turn has ended takes a phrase for 30 minutes, even if you were not wearing the
-  glasses then, also when its answer speaks of something on the risky list, such as a push: a
-  phrase does not approve that. A session that is still working and one whose turn ended more than
-  30 minutes ago take none.
+  For a session with Remote Control on, *Type on your phone* comes first, right under the guide row.
+  A session whose turn has ended takes a phrase for the *Time to send* set on the phone page (1 hour
+  at first, or *Any time*), even if you were not wearing the glasses then, also when its answer
+  speaks of something on the risky list, such as a push: a phrase does not approve that. A session
+  that is still working and one whose time has passed take none. Even with *Any time*, a turn takes
+  none once the session closes, seven days have passed, or the PC program is stopped or stays off for
+  over five minutes. From this version on, a restart or an update within that time keeps the turn
+  and offers *Type on your phone* again at once. It is not kept through the update to this version,
+  for a session idle over 12 hours, or for one whose conversation Session Pager cannot read.
 - **The glasses menu**: usage, mark all read, and the approval switch.
 
-The phone page has the settings, in groups: **Glasses** (Approve and answer, Send phrases, Hide
-read sessions), **Quick phrases**, and **General** (language: English or Korean; Demo mode, which
+The phone page has the settings, in groups: **Glasses** (Approve and answer, Send phrases, Time to
+send, Hide read sessions), **Quick phrases** (drag a phrase by its handle, or press and hold it, to
+change the order; the glasses list them in that order), and **General** (language: English or Korean; Demo mode, which
 needs no PC).
 
 ## What the glasses can and cannot do
@@ -115,15 +124,19 @@ needs no PC).
 - A request is shown in full before the choices appear, and the first row of every list is a
   guide row that chooses nothing.
 - The glasses can send only phrases you stored on the phone page. Free text cannot be sent.
+  *Type on your phone* sends no text either: it asks the session for a notification, and you type
+  in the Claude app.
 - Every request and closing question that reaches the PC program through the permission hook
   is written to `audit.log` in the data folder, with how it ended and what was picked.
 - Turning *Approve and answer* off on the phone page (or in the glasses menu) hands everything
   back to the PC at once.
-- An answer or a phrase sent from the glasses wakes the session. Like a prompt you type, it uses
-  your Claude usage; with an API key it is billed per token.
-- An answer or a phrase from the glasses approves only what it answers. From then until you type
-  in that session on the PC, Session Pager's guard denies what the glasses could not approve as a
-  command: commands on the risky list (in Bash, PowerShell or Monitor, in code that REPL or Eval
+- An answer, a phrase or *Type on your phone* sent from the glasses wakes the session. Like a
+  prompt you type, it uses your Claude usage; with an API key it is billed per token. With *Any
+  time*, one sent long after the turn ended (usually over an hour) can use more, as Claude reads
+  the conversation again.
+- An answer or a phrase from the glasses approves only what it answers, and *Type on your phone*
+  approves nothing. From then until you type in that session on the PC, Session Pager's guard
+  denies what the glasses could not approve as a command: commands on the risky list (in Bash, PowerShell or Monitor, in code that REPL or Eval
   runs, or inside a skill Claude loads), writing settings or secret files or files outside the
   project, and connector (MCP) tools that send, publish, merge, push, upload, share, delete or pay,
   or drive a browser or the desktop, the desktop app's own tools included (auto-merge, sending to
@@ -213,6 +226,47 @@ without it.
   turn it on for every session, turn on *Enable Remote Control for all sessions* in `/config`.
 - **Phone.** In the Claude app (or claude.ai/code), signed in to the same account, open Code: the
   PC's sessions are listed by name.
+- **Straight from Session Pager.** On iPhone, *Open in the Claude app* under *On your glasses* at
+  the top of the Session Pager phone page opens the session the glasses last showed in the Claude
+  app. It works only for a session with Remote Control on. The Claude app must be installed on the
+  iPhone and signed in to the same account as the PC's Claude Code; what happens without it has not
+  been checked. It needs plugin 1.1.0 and PC program 1.2.0. Other phones have not been tested yet,
+  so they do not show this card.
+- **From the glasses: *Type on your phone*.** For a session with Remote Control on whose ended
+  turn takes a quick phrase ([On the glasses](#on-the-glasses)), the glasses list *Type on your
+  phone*. Pick it, and the PC program hands that session a fixed request line: its Claude sends one
+  notification to the Claude app on your phone and ends its turn. Tap the notification to open the
+  session in the Claude app, and type there. The glasses say that a phone notification was
+  requested, and what to do if none comes: the PC program knows only that it asked. The session is
+  asked to say in its answer whether it sent the notification; without one, open the session
+  yourself (on an iPhone, *Open in the Claude app* above). A question the turn ended with stays
+  unanswered: answer it in the Claude app. After a pick the row leaves that session until the PC
+  program learns how the request went (at most 10 minutes), and a note that a phone notification
+  was requested takes its place. If the notification was sent, the row stays away two more
+  minutes; if not, it comes back at once. If the woken turn itself fails (an API error or a usage
+  limit), the row also comes back at once, and that does not count as a failed request. After two
+  failed requests in a row, the row stays out of that session until you type in it, on the PC or
+  in the Claude app. A restart of the PC program forgets the two minutes and the failures.
+  - It needs plugin 1.2.0 and PC program 1.2.0, *Approve and answer* and *Send phrases* on, and
+    the Claude app on the phone signed in to the same account as the PC's Claude Code, with its
+    notifications allowed. With no quick phrases stored, a turn that ends without a question is not
+    held, so the row then shows only under a closing question. Demo mode has no such row.
+  - Cost: each pick wakes the session for a turn in which it reads its whole conversation again
+    two or three times, so a long session costs more, and more again when the turn ended long ago
+    (usually over an hour).
+  - The notification is written by the session's Claude, with a short name of its work, and may
+    show on your lock screen.
+  - It relies on Claude Code's own notification tool, which is not a documented interface: it may
+    stop working after a Claude Code update. The tool may also skip the notification when it
+    judges that you are at the PC. Besides the phone, Claude Code may show the same text as a
+    notification on the PC itself; Session Pager keeps none of it.
+  - Seen so far: a notification asked for in a session of the desktop app reached a locked iPhone,
+    and tapping it opened that session. Picking the row on real glasses, Android phones and
+    terminal sessions with `/remote-control` have not been tried yet.
+  - The request approves nothing. Like an answer from the glasses, it puts the guard on that
+    session until you type in it, on the PC or in the Claude app. A prompt you type that quotes
+    the request line Session Pager sent is taken for that line, so the guard stays until your
+    next prompt.
 - The PC must be on and the session (the desktop app or `claude`) running. Keep the PC awake as
   above.
 - A message sent through Remote Control is a prompt typed in that session, so it releases Session
@@ -227,7 +281,7 @@ without it.
 - **Your phone and glasses can approve for you.** Anyone holding your unlocked phone or wearing
   your glasses can approve and send phrases. Lock the phone, or turn *Approve and answer* off,
   when you are away from them.
-- **Phrases cost usage.** Each quick phrase or answer starts a new turn of the session.
+- **Phrases cost usage.** Each quick phrase, answer or *Type on your phone* starts a new turn of the session.
 - **Bypass-permissions mode.** When Claude Code runs with `--dangerously-skip-permissions` (or
   the `bypassPermissions` mode) it asks for nothing: no request reaches the glasses or the risky
   list, and Session Pager cannot stop a command.
@@ -254,6 +308,15 @@ without it.
   developer, to Even Realities' servers by this plugin, or to any third party.
 - Text that looks like a credential (keys, tokens, passwords) is masked on the PC before it
   leaves.
+- For *Type on your phone*, the PC program hands the session a fixed request line with no text
+  of yours in it. The notification is written by the session's Claude, travels through Anthropic
+  and your phone's push notification service, and may show on your lock screen. The PC program
+  keeps none of its text; `bridge.log` notes only whether the session reported it as sent.
+- For a session with Remote Control on, its Remote Control session id goes to the phone too (for
+  *Open in the Claude app*). The PC program reads it from the session files Claude Code keeps on
+  the PC (`<number>.json`), in `~/.claude/sessions` and in the `sessions` folder of
+  `CLAUDE_CONFIG_DIR` and of the Claude Code folder recorded at setup. It never opens the key
+  files next to them, and the id stays out of the data folder and the logs.
 - The PC program listens on `127.0.0.1` only. It refuses anything that arrives through
   Tailscale Funnel (the public internet), and `session-pager pair` gives no code while Funnel is
   on for its port.
@@ -274,9 +337,9 @@ without it.
   until the session ends or 12 hours after its last event; a log of event names and glasses
   gestures without session text; the audit log; the settings; your original status line setting;
   the path of your Claude Code folder when `CLAUDE_CONFIG_DIR` moves it, and of the other Claude
-  Code settings files setup put hooks in; for each session that took an answer or a phrase from
-  the glasses, a small mark with its session id and the time (gone when you type in that session,
-  no longer used after 12 hours); and backups of the Claude Code settings file.
+  Code settings files setup put hooks in; for each session that took an answer, a phrase or a
+  *Type on your phone* request from the glasses, a small mark with its session id and the time
+  (gone when you type in that session, no longer used after 12 hours); and backups of the Claude Code settings file.
   `session-pager uninstall --purge` deletes them; a folder that also holds files Session Pager did
   not make is left alone and named instead.
 - Turning on Tailscale HTTPS certificates publishes your PC's tailnet name
@@ -315,6 +378,8 @@ Options: `--yes` answers yes to every question, `--lang en|ko` picks the languag
 | "This phone is no longer paired" on the glasses | The phone was removed on the PC (`revoke`), the data folder was deleted, or the phone was paired by version 0.1 (1.0 pairs in a new way). Pair again |
 | No sessions on the glasses | Hooks installed? (`session-pager status`.) A session opened before setup may need a new prompt or a restart. If you use `CLAUDE_CONFIG_DIR`, run setup in a terminal where it is set: setup then changes that folder |
 | Usage shows "no data" on the glasses | The `claude` command must be on the PATH of the account that runs the PC program (on Windows `claude.exe`, or the `claude.cmd` of an npm install) |
+| No *Type on your phone* on the glasses | It shows only for a session with Remote Control on whose ended turn takes a quick phrase (*Approve and answer* and *Send phrases* on, within *Time to send*). It is away while a pick waits for its result (at most 10 minutes) and for two minutes after a notification was sent. After two failed requests in a row, it stays away from that session until you type in it, on the PC or in the Claude app. With no quick phrases stored, only under a closing question. It needs plugin 1.2.0 and PC program 1.2.0 |
+| No notification after *Type on your phone* | Read the session's last answer: it is asked to say whether it sent one. Is the Claude app on the phone signed in to the same account, with notifications allowed? Claude Code may skip the notification when it judges that you are at the PC. Open the session yourself (*Open in the Claude app* on an iPhone), or pick the row again when it comes back (another turn; if that one fails too, the row stays away until you type in the session) |
 | A request does not offer choices on the glasses | It is on the risky list, approval on the glasses is off, or the permission hook was not installed (run `session-pager setup` again). Answer on the PC or phone |
 | "SessionEnd hook [...] failed" when Claude Code exits | The program folder the hooks run (or node) was moved or deleted; `session-pager status` names the missing file. Run the line of step 1 of [Set up](#set-up-about-five-minutes) again (it puts the program back and points the hooks at it), or run it with `uninstall` in place of `setup` |
 

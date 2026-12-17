@@ -28,11 +28,13 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { autostartPlan, autostartState, autostartTarget, autostartUnreadable, removeAutostart, writeAutostart } from './autostart.mjs'
 import { bareOrQuoted, createSettings, defaultStateDir, DENIED, GONE, isLink, leadsNowhere, linkTarget, LOCAL_HEADER, newNonce, NONCE_HEADER, programCommand, PROOF_HEADER, provenByBridge, quoted, readLocalToken, removeFile, removeTree, runnable, STATE_FILES, STATE_FOLDERS, stateDir, statCode, VERSION, workspaceRoot } from './config.mjs'
+import { startDetached } from './detach.mjs'
 import { MAX_DEVICES } from './devices.mjs'
 import { LAUNCHER_CMD, LAUNCHER_SH, RUNTIME, packageJson } from './files.mjs'
 import { guideHttps, guidePhone, guideTailscale, installPlan, openMacApp, openPage, runInstaller, runServe } from './guide.mjs'
 import { isLang, osLang } from './i18n.mjs'
 import { hookPorts, installed, namesFolder, parseSettings, PORT_TAKEN, portFolders, run as hooks, usesFolder } from './install.mjs'
+import { markStopped, markTried, readRevive } from './revive.mjs'
 import { phoneAddress, runTailscale, serveConfig, serveOffArgs, serveOnArgs, servePlan, tailnet } from './tailscale.mjs'
 import { claudeSettingsDir, forgetClaudeDir, forgetSettingsFile, recordedSettings, samePath, unreadableRecord } from './title.mjs'
 import { clearUsageOff, usageSkipReason, usageState, writeUsageOff } from './usage.mjs'
@@ -72,6 +74,7 @@ const WORDS = {
     portBusy: (port) => `포트 ${port}를 다른 프로그램이 쓰고 있습니다. 그 프로그램을 끄거나 --port로 다른 번호를 고르세요.`,
     startedBackground: (port) => `창 없이 실행했습니다 (127.0.0.1:${port}). 끝내기: session-pager stop`,
     startFailed: (log) => `실행하지 못했습니다. 기록: ${log}`,
+    startTied: (why) => `Windows가 따로 실행하지 못해(${why}) 이 창이나 이 앱에 딸린 채로 실행했습니다. 이 창이나 앱이 닫히면 함께 꺼질 수 있습니다.`,
     stopped: '끝냈습니다.',
     notRunning: '실행 중이 아닙니다. 먼저 session-pager start (또는 start --background)를 실행하세요.',
     ownElsewhere: (port, use, stop) => [`이 저장 폴더의 PC 프로그램이 이미 포트 ${port}에서 실행 중입니다. 한 저장 폴더에 PC 프로그램을 하나 더 실행하면 로컬 토큰을 새로 써서, 포트 ${port}의 것은 이 폴더의 명령에 더 답하지 않습니다. 그 포트를 쓰거나, 먼저 그것을 끄세요.`, `그 포트를 쓰려면: ${use}`, `먼저 끄려면: ${stop}`],
@@ -279,6 +282,7 @@ const WORDS = {
     portBusy: (port) => `Port ${port} is used by another program. Close it or pick another with --port.`,
     startedBackground: (port) => `Started without a window (127.0.0.1:${port}). To stop: session-pager stop`,
     startFailed: (log) => `Could not start. Log: ${log}`,
+    startTied: (why) => `Windows could not start it on its own (${why}), so it runs tied to this window or app and may stop when that closes.`,
     stopped: 'Stopped.',
     notRunning: 'Not running. Run session-pager start (or start --background) first.',
     ownElsewhere: (port, use, stop) => [`This data folder's bridge is already running on port ${port}. A second bridge of one data folder writes a new local token, and the one on port ${port} would then no longer answer this folder's commands. Use that port, or stop that bridge first.`, `To use that port: ${use}`, `To stop that bridge first: ${stop}`],
@@ -590,12 +594,13 @@ async function start(ctx) {
     return 1
   }
   if (ctx.flags.has('background')) {
-    const child = spawn(process.execPath, [join(HERE, 'cli.mjs'), 'start', ...portArgs], { detached: true, stdio: 'ignore', windowsHide: true })
-    child.unref()
+    // Not tied to this process or to what started it (on Windows, its job: bridge/detach.mjs).
+    const started = ctx.deps.detach({ file: process.execPath, args: [join(HERE, 'cli.mjs'), 'start', ...portArgs], cwd: ctx.home, platform: ctx.deps.platform })
     for (let i = 0; i < 40; i += 1) {
       await sleep(250)
       if (await bridgeStatus(ctx)) {
         ctx.out(ctx.t.startedBackground(ctx.port))
+        if (started.how === 'tied') ctx.out(ctx.t.startTied(started.why))
         return 0
       }
     }
@@ -617,7 +622,13 @@ async function start(ctx) {
     ctx.out(ours ? ctx.t.alreadyRunning(ctx.port) : ctx.denied ? ctx.t.otherState(ctx.port) : ctx.t.portBusy(ctx.port))
     return ours ? 0 : 1
   }
-  process.on('SIGINT', stop)
+  // Started: the event hook may start it again if it ends on its own (bridge/revive.mjs).
+  markStopped(ctx.dir, false)
+  // Ctrl+C is the user stopping it: the hook leaves it off.
+  process.on('SIGINT', () => {
+    markStopped(ctx.dir, true)
+    return stop()
+  })
   process.on('SIGTERM', stop)
   ctx.out(ctx.t.title(VERSION))
   ctx.out(ctx.t.running(bridge.port))
@@ -625,11 +636,19 @@ async function start(ctx) {
   return new Promise(() => {}) // until Ctrl+C or `session-pager stop`
 }
 
-async function stop(ctx) {
+// Stopped on purpose: marked before the bridge is asked to stop, so the turn-end hooks it lets go
+// as it stops find the mark at once and end (bridge/stop-hook.mjs), and the event hook leaves it
+// off (bridge/revive.mjs). restart: setup stops an older copy to start the new one: a try to start
+// it counts as made now instead (setup marks it stopped when the new one does not start), so the
+// hooks wait for the new one without starting one meanwhile. Not stopped: the mark goes back.
+async function stop(ctx, { restart = false } = {}) {
   if (!(await bridgeStatus(ctx))) {
     ctx.out(notRunning(ctx))
     return ctx.denied ? 1 : 0
   }
+  const before = readRevive(ctx.dir)
+  if (restart) markTried(ctx.dir)
+  else markStopped(ctx.dir, true)
   const answer = await local(ctx, '/local/stop')
   for (let i = 0; answer?.ok && i < 20; i += 1) {
     await sleep(250)
@@ -638,6 +657,8 @@ async function stop(ctx) {
       return 0
     }
   }
+  if (restart) markTried(ctx.dir, before.at)
+  else markStopped(ctx.dir, before.stopped)
   ctx.out(ctx.t.stopNotOurs)
   return 1
 }
@@ -1174,17 +1195,25 @@ async function setup(ctx) {
     return 1
   }
   let running = await bridgeStatus(ctx)
+  let restarting = false // an older copy was stopped for the new one
   if (running && running.version !== VERSION) {
-    await stop(ctx) // an older copy is running: the new files take over
+    await stop(ctx, { restart: true }) // an older copy is running: the new files take over
     running = null
+    restarting = true
+  }
+  // Not started again after all: stopped as `session-pager stop` leaves it (bridge/revive.mjs).
+  const leftOff = async () => {
+    if (restarting && !(await bridgeStatus(ctx))) markStopped(ctx.dir, true)
   }
   const elsewhere = running ? null : await ownElsewhere(ctx)
   if (elsewhere !== null) {
+    await leftOff()
     for (const line of ownElsewhereNote(ctx, elsewhere)) ctx.out(line)
     ctx.out(left())
     return 1
   }
   if (!running && (await confirm(ctx, ctx.t.startAsk))) await start({ ...ctx, flags: new Set([...ctx.flags, 'background']) })
+  await leftOff()
   if (address && (await bridgeStatus(ctx))) await pair(ctx)
   ctx.out(hooksFailed ? ctx.t.doneExceptHooks : ctx.t.done)
   ctx.out(address ? ctx.t.doneNext : ctx.t.guideLater)
@@ -1575,7 +1604,7 @@ export async function main(argv, { io = terminal(), deps = {}, home = homedir() 
     // folder setup used last time, else ~/.claude (bridge/title.mjs).
     file: resolve(values.file ?? join(claudeSettingsDir(dir, process.env, home), 'settings.json')),
     deps: {
-      tailnet, serveConfig, runTailscale, handOver, autostart: {},
+      tailnet, serveConfig, runTailscale, handOver, autostart: {}, detach: startDetached,
       platform: process.platform, installPlan, runInstaller, openPage, openMacApp, pollMs: 2000, // setup's guide
       ...deps,
     },

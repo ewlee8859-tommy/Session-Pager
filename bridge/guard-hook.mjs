@@ -85,7 +85,7 @@ export function markFile(dir, id) {
   return name ? join(dir, GUARD_FOLDER, name) : null
 }
 
-// Leaves the mark of a session (kind: 'answer' or 'say'). true once it is written; false when it
+// Leaves the mark of a session (kind: 'answer', 'say' or 'phone'). true once it is written; false when it
 // could not be (the bridge then hands nothing on). Marks too old to count go at the same time.
 export function writeMark(dir, id, kind, now = Date.now()) {
   const file = markFile(dir, id)

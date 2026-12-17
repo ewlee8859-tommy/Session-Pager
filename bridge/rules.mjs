@@ -56,6 +56,24 @@ const git = (rest) => new RegExp(GIT + rest, 'i')
 // The rest of one command: up to the next ; & | or line.
 const REST = String.raw`[^;&|\n]*`
 
+// The deploying words count wherever a command names them, since a script or a task may be called
+// anything ('npm run release', './deploy.sh'). One place does not: the folder a command moves to
+// (cd, Set-Location, 'git -C') when the word is only a part of its name ('release-work'). A project
+// in such a folder had every command held, a plain 'git status' too (2026-12-14). A folder called
+// just 'deploy' still counts, and so does a part that holds $( ), a block or a backtick: it may run
+// something.
+const DEPLOYING = /\b(deploy|publish|release)\b/i
+const DEPLOYING_ALONE = /(?<![\w.-])(deploy|publish|release)(?![\w.-])/i
+const MOVES = /^\s*(cd|chdir|pushd|sl|Set-Location|Push-Location)\s/i
+const GIT_FOLDER = new RegExp(String.raw`^\s*git\s+-C\s+(${QUOTED})`)
+const deploying = {
+  test: (command) => command.split(/[;&|\r\n]/).some((part) => {
+    if (!DEPLOYING.test(part) || /[`({]/.test(part)) return DEPLOYING.test(part)
+    if (MOVES.test(part)) return DEPLOYING_ALONE.test(part)
+    return DEPLOYING.test(part.replace(GIT_FOLDER, (whole, folder) => (DEPLOYING_ALONE.test(folder) ? whole : 'git')))
+  }),
+}
+
 // Shell commands the glasses never approve. Matched anywhere in the command, any case.
 export const PHONE_ONLY_COMMANDS = [
   // deleting
@@ -98,7 +116,7 @@ export const PHONE_ONLY_COMMANDS = [
   [git(String.raw`worktree\s+remove\b${REST}\s(-f|--force)\b`), '삭제'],
   [/\bgh\s+(pr\s+(merge|create|close|edit|comment|review|ready)|issue\s+(create|comment|close|edit|delete|transfer)|gist\s+(create|edit|delete)|release|repo\s+(delete|create|edit|rename|archive|fork|sync)|secret|variable|auth|api|ssh-key|gpg-key|workflow\s+(run|enable|disable))\b/i, 'GitHub'],
   // deploying and publishing
-  [/\b(deploy|publish|release)\b/i, '배포'],
+  [deploying, '배포'],
   [/\b(vercel|netlify|firebase|flyctl|fly|heroku|wrangler|amplify)\b/i, '배포'],
   [/\b(kubectl|helm|terraform|pulumi)\b/i, '인프라'],
   [/\bdocker\s+(push|rm|rmi|system\s+prune|volume\s+rm)\b/i, '컨테이너'],

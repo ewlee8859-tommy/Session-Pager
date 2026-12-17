@@ -1,7 +1,7 @@
 // Session Pager bridge state: Claude Code hook events in, a glasses-sized snapshot out.
 // Pure logic (no I/O) so it can be tested without a server.
 import { basename } from 'node:path'
-import { glassesLine } from './i18n.mjs'
+import { PHONE_REQUEST, glassesLine } from './i18n.mjs'
 
 // Display order: sessions that need the user come first.
 export const STATE_ORDER = ['approval', 'done', 'waiting', 'working', 'idle']
@@ -930,9 +930,10 @@ export function createStore({ now = () => Date.now() } = {}) {
         // a hook's feedback; seen 2026-12-06). That is not what the user asked: the title and
         // the request line stay, except that a pick on the glasses is shown as the request.
         const notice = /^\s*<task-notification>/.test(input.prompt ?? '')
-        // (bridge/i18n.mjs: the line of a pick, or of a phrase sent from the glasses)
+        // (bridge/i18n.mjs: the line of a pick, of a phrase sent from the glasses, or of the
+        // request for phone input, '안경 요청: 폰에서 직접 입력' in either language)
         const picked = notice ? glassesLine(input.prompt) : null
-        const line = notice ? (picked ? clip(redact(`${picked.kind === 'say' ? '안경 말' : '안경 답'}: ${picked.text}`), MAX_TITLE) : s.prompt) : clip(redact(firstLine(input.prompt)), MAX_TITLE)
+        const line = notice ? (picked ? (picked.kind === 'phone' ? PHONE_REQUEST : clip(redact(`${picked.kind === 'say' ? '안경 말' : '안경 답'}: ${picked.text}`), MAX_TITLE)) : s.prompt) : clip(redact(firstLine(input.prompt)), MAX_TITLE)
         if (input.session_title) rename(s, input.session_title)
         if (!s.title && line && !notice) s.title = line
         // The newest request's line, whatever order the events came in.
@@ -1120,6 +1121,15 @@ export function createStore({ now = () => Date.now() } = {}) {
     return { ...shown, doing: doing(s) }
   }
   const transcript = (id) => sessions.get(id)?.transcript ?? null
+  // When the session's newest prompt started (its hook's time: a typed prompt or a notice that woke
+  // it), -Infinity when none with a time is known; null when the session is not in the list (ended,
+  // dropped, never seen). Kept across restarts (save, load): for a turn held again after one
+  // (bridge/server.mjs, heldAgain).
+  function promptStart(id) {
+    const s = sessions.get(id)
+    if (!s) return null
+    return typeof s.promptAt === 'number' ? s.promptAt : -Infinity
+  }
 
   // Persistence across bridge restarts.
   function save() {
@@ -1136,5 +1146,5 @@ export function createStore({ now = () => Date.now() } = {}) {
     bump()
   }
 
-  return { applyHook, applyStatus, applyUsage, applyTitle, named, resume, wake, touch: bump, markSeen, markAllSeen, prune, snapshot, session, transcript, save, load, version: () => version }
+  return { applyHook, applyStatus, applyUsage, applyTitle, named, resume, wake, touch: bump, markSeen, markAllSeen, prune, snapshot, session, transcript, promptStart, save, load, version: () => version }
 }
