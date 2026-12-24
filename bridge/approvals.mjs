@@ -53,7 +53,10 @@ export function hookOutput(decision) {
 // lang: () => 'ko' | 'en', the language of the lines a session reads (bridge/i18n.mjs).
 // askHoldMs: how long a turn-end question or an open turn is held, or a function giving it now
 // (the bridge reads the setting; rehold() applies a change to what is held).
-export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = ASK_HOLD_MS, audit = () => {}, onChange = () => {}, lang = () => 'ko' } = {}) {
+// Ends of a request that say it was answered or is gone. ('hook ended': whoever ran the waiting hook stopped it.)
+const ANSWERED = new Set(['allowed', 'denied', 'answered', 'answered elsewhere', 'hook ended'])
+
+export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = ASK_HOLD_MS, audit = () => {}, onChange = () => {}, onHelperAnswered = () => {}, lang = () => 'ko' } = {}) {
   const askHold = () => (typeof askHoldMs === 'function' ? askHoldMs() : askHoldMs)
   const pending = new Map()
   // A turn-end entry takes the id its turn's end was given (bridge/server.mjs, turnEnds), so the
@@ -81,6 +84,7 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
       reason: glasses ? '' : reason,
       input: input?.tool_input ?? {},
       toolUseId: typeof input?.tool_use_id === 'string' ? input.tool_use_id : '',
+      helper: typeof input?.agent_id === 'string' ? input.agent_id.slice(0, 64) : '', // which helper of the session asks
       hookAt: typeof hookAt === 'number' ? hookAt : null,
     }
     let settle
@@ -201,10 +205,15 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
     for (const entry of [...pending.values()]) if (entry.via === 'stop' && entry.sessionId === sessionId) finish(entry, null, why)
   }
 
+  // A request of this helper is still open here.
+  const holds = (sessionId, helper) => [...pending.values()].some((e) => e.helper === helper && e.sessionId === sessionId)
+
   function finish(entry, output, outcome) {
     clearTimeout(entry.timer)
     pending.delete(entry.id)
     entry.settle(output)
+    // (Expired, turned off, the glasses away: the PC's own dialog still asks.)
+    if (entry.helper && ANSWERED.has(outcome) && !holds(entry.sessionId, entry.helper)) onHelperAnswered(entry.sessionId, entry.helper)
     if (entry.kind !== 'open' || outcome === 'said' || outcome === 'phone') audit(outcome, entry)
     onChange()
   }
@@ -261,14 +270,23 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
   // at: when the event's hook started (bridge/config.mjs, AT_HEADER). Claude Code does not wait
   // for the event hooks, so one can arrive after a request made after it (this turn's own
   // prompt, say): an event older than the request's hook ends nothing.
-  function sessionEvent(input, at = null) {
+  // A helper's request is not over with the session's turn, nor when another task wakes the session:
+  // helperAsks(helper) says whether it still asks (bridge/state.mjs), and the request ends with that,
+  // whatever the event. (Without it, as when the session is archived, it ends like any other.)
+  function sessionEvent(input, at = null, helperAsks = null) {
     const sessionId = String(input?.session_id ?? '')
     const event = input?.hook_event_name
     const ends = ['UserPromptSubmit', 'Stop', 'StopFailure', 'SessionEnd'].includes(event)
     const toolDone = event === 'PostToolUse' || event === 'PostToolUseFailure'
-    if (!ends && !toolDone) return
+    const helper = typeof input?.agent_id === 'string' ? input.agent_id.slice(0, 64) : ''
+    if (!ends && !toolDone && !helperAsks) return
     for (const entry of [...pending.values()]) {
       if (entry.sessionId !== sessionId) continue
+      if (entry.helper && helperAsks && !helperAsks(entry.helper)) {
+        finish(entry, null, 'session moved on')
+        continue
+      }
+      if (!ends && !toolDone) continue
       if (typeof at === 'number' && typeof entry.hookAt === 'number' && at < entry.hookAt) continue
       if (entry.via === 'stop') {
         if (ends && event !== 'Stop') finish(entry, null, 'session moved on')
@@ -276,7 +294,8 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
       }
       const same = entry.toolUseId && input.tool_use_id
         ? entry.toolUseId === input.tool_use_id
-        : entry.tool === input.tool_name && (entry.kind === 'question' || JSON.stringify(entry.input) === JSON.stringify(input.tool_input ?? {}))
+        : entry.helper === helper && entry.tool === input.tool_name && (entry.kind === 'question' || JSON.stringify(entry.input) === JSON.stringify(input.tool_input ?? {}))
+      if (ends && entry.helper && event !== 'SessionEnd' && helperAsks) continue // it still asks
       if (ends || same) finish(entry, null, ends ? 'session moved on' : 'answered elsewhere')
     }
   }
@@ -305,5 +324,5 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
     }
   }
 
-  return { add, addAsk, addOpen, say, sayable, sayIds, endAsks, rehold, holdEnds, decide, release, releaseHeld, sessionEvent, list, close, size: () => pending.size }
+  return { add, addAsk, addOpen, say, sayable, sayIds, endAsks, rehold, holdEnds, decide, release, releaseHeld, holds, sessionEvent, list, close, size: () => pending.size }
 }

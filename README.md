@@ -85,8 +85,11 @@ is restarted.
 ## On the glasses
 
 - **Session list**: every session, the ones that need you first. Under a session that is working or
-  waiting for an approval or input, a dim line shows the step its task list is on. Scroll moves
-  the bar; tap opens the session beside it.
+  waiting for an approval or input, a dim line shows the step its task list is on. A session that
+  ended its turn while a test or a helper of it still runs reads *Working*, with *1 running in the
+  background* under it; its last answer can be read meanwhile. A command counts for an hour, so a
+  server you leave on does not hide a finished session for good. Scroll moves the bar; tap opens the
+  session beside it.
 - **A session**: its last answer in pages. Tap or scroll turns the page. Double tap goes back to
   the list; double tap on the list asks whether to leave.
 - **A request** (a tool wants permission, or a question with choices): read it, tap, then scroll
@@ -333,7 +336,8 @@ without it.
   `session-pager revoke <id>` removes one.
 - Kept on the PC, in the data folder (`~/.session-pager`): the current session list (for each
   session its folder path, latest prompt and tool lines, transcript path, last answer up to 6,000
-  characters and task list up to 200 characters a step, no step with credential-looking text),
+  characters, task list up to 200 characters a step, no step with credential-looking text, and
+  the ids and kinds of its background tasks, not what they run),
   until the session ends or 12 hours after its last event; a log of event names and glasses
   gestures without session text; the audit log; the settings; your original status line setting;
   the path of your Claude Code folder when `CLAUDE_CONFIG_DIR` moves it, and of the other Claude

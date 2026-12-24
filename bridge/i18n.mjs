@@ -137,6 +137,9 @@ export const SESSION_RULE = {
 // --- 2. Labels for the glasses --------------------------------------------------------------
 // The request line of a session woken by '폰에서 직접 입력', whichever language woke it.
 export const PHONE_REQUEST = '안경 요청: 폰에서 직접 입력'
+// Under a session whose turn has ended while work of its own still runs (bridge/state.mjs, behind). The
+// plugin writes the same line in its own words; those up to 1.2 show this one.
+export const behindLine = (count, lang = 'ko') => (lang === 'en' ? `${count} running in the background` : `뒤에서 ${count}개 실행 중`)
 const EXACT = new Map([
   // a failed turn (bridge/state.mjs)
   ['사용 한도에 걸렸습니다', 'Usage limit reached'],
@@ -150,6 +153,8 @@ const EXACT = new Map([
   ['출력 길이 한도를 넘었습니다', 'Output length limit exceeded'],
   ['클라우드 인증 오류입니다', 'Cloud credential error'],
   ['알 수 없는 오류', 'Unknown error'],
+  // a Codex conversation (bridge/state.mjs, STILL)
+  ['한 시간 넘게 기록이 없습니다', 'Nothing written for over an hour'],
   ['(폴더 없음)', '(no folder)'],
   // why the glasses may not answer (bridge/server.mjs, bridge/rules.mjs)
   ['안경 승인 꺼짐', 'glasses approval is off'],
@@ -211,10 +216,12 @@ export function toEn(text) {
   return out.replaceAll('[가림]', '[hidden]')
 }
 
-// The user's own text (answers, notices, commands) keeps its words: only the mask word changes.
+// The user's own text (answers, notices, commands) keeps its words: only the mask word changes. (A
+// notice can also be a sentence of the bridge: state.mjs, STILL. While work runs behind an ended turn
+// `tool` holds that turn's answer: state.mjs, session().)
 const mask = (text) => (typeof text === 'string' ? text.replaceAll('[가림]', '[hidden]') : text)
-const session = (s) => ({ ...s, project: toEn(s.project), tool: toEn(s.tool), prompt: toEn(s.prompt), error: toEn(s.error), notice: mask(s.notice),
-  ...(typeof s.answer === 'string' ? { answer: mask(s.answer) } : {}) })
+const session = (s) => ({ ...s, project: toEn(s.project), tool: s.behind ? mask(s.tool) : toEn(s.tool), prompt: toEn(s.prompt), error: toEn(s.error), notice: EXACT.get(s.notice) ?? mask(s.notice),
+  ...(s.behind ? { doing: behindLine(s.behind, 'en') } : {}), ...(typeof s.answer === 'string' ? { answer: mask(s.answer) } : {}) })
 const approval = (a) => ({ ...a, project: toEn(a.project), summary: toEn(a.summary), reason: toEn(a.reason), detail: mask(a.detail),
   questions: (a.questions ?? []).map((q) => ({ ...q, question: mask(q.question) })) })
 

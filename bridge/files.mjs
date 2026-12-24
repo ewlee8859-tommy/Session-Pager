@@ -7,6 +7,8 @@ export const RUNTIME = [
   'approvals.mjs',
   'autostart.mjs',
   'cli.mjs',
+  'codex-send.mjs',
+  'codex.mjs',
   'config.mjs',
   'detach.mjs',
   'devices.mjs',

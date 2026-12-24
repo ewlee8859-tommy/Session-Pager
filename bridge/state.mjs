@@ -1,7 +1,7 @@
 // Session Pager bridge state: Claude Code hook events in, a glasses-sized snapshot out.
 // Pure logic (no I/O) so it can be tested without a server.
 import { basename } from 'node:path'
-import { PHONE_REQUEST, glassesLine } from './i18n.mjs'
+import { PHONE_REQUEST, behindLine, glassesLine } from './i18n.mjs'
 
 // Display order: sessions that need the user come first.
 export const STATE_ORDER = ['approval', 'done', 'waiting', 'working', 'idle']
@@ -640,6 +640,11 @@ export const FAILURE = {
   cloud_credential_error: '클라우드 인증 오류입니다',
 }
 
+// A failed turn of a Codex conversation (bridge/codex.mjs): its kinds, where they mean the same.
+const CODEX_FAILURE = { usage_limit_exceeded: FAILURE.rate_limit, unauthorized: FAILURE.authentication_failed }
+// A turn that began, never ended and has written nothing for an hour (codex.mjs, STILL_MS).
+export const STILL = '한 시간 넘게 기록이 없습니다'
+
 export function projectName(cwd) {
   return basename((cwd ?? '').replace(/[\\/]+$/, '')) || '(폴더 없음)'
 }
@@ -678,6 +683,31 @@ const MAX_STEP = 80
 const MAX_KEPT_STEP = 200 // what state.json keeps of a step
 const MAX_TASKS = 100
 const ACTIVE = new Set(['working', 'approval', 'waiting'])
+
+// What still runs behind a turn that has ended (the Stop hook's background_tasks, Claude Code 2.1.145
+// and later): the session waits for it and goes on by itself, so it is not finished (owner 2026-12-24).
+// Only each one's id, its kind and when it was first told are kept: not what it runs.
+// A command can run for good (a server): it counts for an hour. Helpers and workflows end (88 minutes at
+// most in two weeks of this PC); their limit is for an end that never woke the session.
+const HOUR_MS = 60 * 60 * 1000
+const BEHIND_MS = new Map([['shell', HOUR_MS], ['monitor', HOUR_MS], ['teammate', HOUR_MS], ['MCP task', HOUR_MS], ['cloud session', HOUR_MS], ['subagent', 3 * HOUR_MS], ['workflow', 3 * HOUR_MS]])
+const MAX_BEHIND = 50
+const MAX_ID = 64
+const AT_ONCE_MS = 2000
+const OVER = /^(?:completed|failed|killed|stopped|cancell?ed)$/i
+const HELPERS = new Set(['subagent', 'workflow', 'teammate']) // what may ask for something
+function keptBehind(list, before, now) {
+  const since = new Map((before ?? []).map((task) => [task.id, task.since]))
+  return list
+    .filter((task) => task && typeof task.id === 'string' && BEHIND_MS.has(task.type) && !(typeof task.status === 'string' && OVER.test(task.status)))
+    .slice(0, MAX_BEHIND)
+    .map((task) => ({ id: task.id.slice(0, MAX_ID), type: task.type, since: since.get(task.id.slice(0, MAX_ID)) ?? now }))
+}
+const endOfTask = (task) => task.since + BEHIND_MS.get(task.type)
+// The same from state.json, which may be damaged: only what is whole is taken.
+const whole = (list, fits) => (Array.isArray(list) ? list.filter((item) => item && typeof item.id === 'string' && item.id.length <= MAX_ID && fits(item)).slice(0, MAX_BEHIND) : [])
+const readBehind = (list, now) => whole(list, (task) => BEHIND_MS.has(task.type) && Number.isFinite(task.since)).map(({ id, type, since }) => ({ id, type, since: Math.min(since, now) }))
+const readAsks = (list, now) => whole(list, (ask) => (ask.state === 'approval' || ask.state === 'waiting') && typeof ask.notice === 'string' && (ask.at === null || Number.isFinite(ask.at))).map(({ id, state, notice, at }) => ({ id, state, notice, at: at === null ? null : Math.min(at, now) }))
 // Plan codes in front of a step: '1. ', '[SD-12] ', '(S2) ', 'SD-12: ', 'S11: ', a code of two
 // or more parts ('ABC-PLAN-12 '), and a bare step, phase or task mark ('S11 ', 'P2 ', 'T3 ')
 // as plans often write them (a name such as 'S3' goes with it). Anywhere: a code in square
@@ -789,7 +819,11 @@ export function createStore({ now = () => Date.now() } = {}) {
     if (s.state !== state) s.since = now()
     s.state = state
     s.at = now()
+    asksItself.delete(s)
   }
+  // Sessions that ask for something themselves, as their own PermissionRequest hook said (it names the
+  // helper when one asks): a helper that works meanwhile says nothing about it.
+  const asksItself = new WeakSet()
 
   // The step the session's own list has in progress (kept text), '' when none. The list touched
   // last wins (a plan or todo list clears the task in front); each list shows only once touched
@@ -799,7 +833,27 @@ export function createStore({ now = () => Date.now() } = {}) {
     if (!s.fresh) return ''
     return s.steps?.[s.current]?.status === 'in_progress' ? s.steps[s.current].text : ''
   }
-  const doing = (s) => (ACTIVE.has(s.state) ? readableStep(stepText(s)) : '')
+  // over: the session's turn has ended, as a Stop hook that tells of its tasks said (behind: those tasks).
+  const running = (s) => (s.over && s.state === 'done' ? s.behind.filter((task) => now() < endOfTask(task)).length : 0)
+  // What its helpers ask for (the agent_id of the PermissionRequest hook, which is the id of the helper's
+  // task at a turn's end: trial 2026-12-24). Such a request waits for the wearer whatever the session
+  // itself does, so it stands beside the session's own state: { id, state, notice, at }, the newest last.
+  const asking = (s) => s.asks?.at(-1)
+  function settle(s, over) { // over(ask): it was answered, or its helper is gone
+    const left = (s.asks ?? []).filter((ask) => !over(ask))
+    const fewer = left.length < (s.asks?.length ?? 0)
+    s.asks = left
+    return fewer
+  }
+  // Still at work in the background: told of at the end of the last turn, or started since. (The helpers
+  // of a workflow have ids of their own.)
+  const atWork = (s, helper) => Boolean(s.behind?.some((task) => task.id === helper || task.type === 'workflow' || task.type === 'teammate'))
+  // How many of its own tasks a session whose turn has ended still waits for.
+  const behind = (s) => (asking(s) ? 0 : running(s))
+  const shownState = (s) => asking(s)?.state ?? (behind(s) ? 'working' : s.state)
+  const doing = (s) => (behind(s) ? behindLine(behind(s)) : !s.over && ACTIVE.has(shownState(s)) ? readableStep(stepText(s)) : '')
+  // A request that named no helper was answered. When the turn had ended (a helper asked), it is still over.
+  const goOn = (s) => set(s, s.over ? 'done' : 'working')
 
   // A task-list call (PreToolUse, or PostToolUse for the Task tools whose ids come back in the
   // result). Returns true when the session's step changed. at: when its hook started, or null
@@ -891,7 +945,9 @@ export function createStore({ now = () => Date.now() } = {}) {
   // answer) is kept when nothing newer replaced it. An event older than the session's end is dropped.
   // held: the bridge itself holds a request of this session (bridge/server.mjs, /permission): its
   // notice stands whatever the hook times say, until a newer event of the session.
-  function applyHook(input, at = null, { held = false } = {}) {
+  // holds(helper): the bridge still has a request of that helper open, and tells when the call it is for
+  // has finished (bridge/approvals.mjs): another call of the helper that finishes says nothing.
+  function applyHook(input, at = null, { held = false, holds = () => false } = {}) {
     const id = typeof input?.session_id === 'string' ? input.session_id : ''
     if (!id) return false
     const event = input.hook_event_name
@@ -912,18 +968,42 @@ export function createStore({ now = () => Date.now() } = {}) {
     }
     const s = upsert(id, input.cwd)
     const late = !held && when !== null && typeof s.eventAt === 'number' && when < s.eventAt
-    if (when !== null && !late) s.eventAt = Math.max(s.eventAt ?? when, when)
+    const helper = typeof input.agent_id === 'string' ? input.agent_id.slice(0, MAX_ID) : ''
+    // (Not an event of a helper: started before the turn's end and applied first, it would make that end late.)
+    if (when !== null && !late && !helper) s.eventAt = Math.max(s.eventAt ?? when, when)
     if (event === 'SessionStart' && when !== null && !late) s.startAt = when
     const newer = (last) => when === null || typeof last !== 'number' || when >= last
     // Where the session's transcript is (for "이전 대화 읽기"). Stays on this PC: session() and
     // snapshot() leave it out.
     if (typeof input.transcript_path === 'string' && input.transcript_path) s.transcript = input.transcript_path
+    // What a helper asked is settled when it goes on to its next call (Claude Code 2.1.355 does not stop
+    // the hook that waits here when the PC answers; calls it makes at once start together), and when it
+    // gives its result in the turn it worked in.
+    let settled = false
+    // An event older than the request says nothing about it.
+    const past = (ask) => when === null || ask.at === null || when >= ask.at
+    if (helper && /^P(?:re|ost)ToolUse/.test(event)) {
+      const from = (ask) => ask.at + (event === 'PreToolUse' ? AT_ONCE_MS : 0)
+      if (event === 'PreToolUse' || !holds(helper)) settled = settle(s, (ask) => ask.id === helper && (when === null || ask.at === null || when > from(ask)))
+    } else if (event === 'PostToolUse' && typeof input.tool_response?.agentId === 'string') {
+      const launched = input.tool_response.agentId.slice(0, MAX_ID)
+      const listed = s.over && !(when !== null && typeof s.answerFrom === 'number' && when > s.answerFrom) // by the end of its turn
+      if (input.tool_response.status !== 'async_launched') settled = settle(s, (ask) => ask.id === launched)
+      // Started in the background: it goes on asking when the user says more in mid-turn. (A turn's end
+      // lists them all. Stopping the turn ends them too, without an event: the hook that waits here is
+      // stopped with them. Trial 2026-12-24, 2.1.355.)
+      else if (!listed && !s.behind?.some((task) => task.id === launched)) s.behind = [...(s.behind ?? []), { id: launched, type: 'subagent', since: now() }].slice(-MAX_BEHIND)
+    }
     switch (event) {
       case 'SessionStart':
         if (late) return input.session_title && rename(s, input.session_title) ? bump() : false
         if (input.source === 'startup' || input.source === 'clear') Object.assign(s, { steps: [], current: -1, tasks: {}, task: '', fresh: false, taskFresh: false })
         if (input.session_title) rename(s, input.session_title)
+        // (A compaction ends none of its helpers and none of its own work.)
+        if (input.source === 'compact' && running(s)) break
         if (s.state !== 'working') set(s, 'idle')
+        if (input.source !== 'compact') Object.assign(s, { behind: [], asks: [] })
+        if (!asking(s)) s.over = false
         break
       case 'UserPromptSubmit': {
         // Claude Code also sends this when a notice wakes the session (a background task ended,
@@ -952,11 +1032,28 @@ export function createStore({ now = () => Date.now() } = {}) {
         s.notice = ''
         s.error = ''
         s.unread = false
+        s.over = false
+        // The notice names the task that ended, in its first line (the result below it may quote another
+        // notice); a helper that still works still asks. A request typed by the user ends what a helper
+        // of the running turn asked.
+        const gone = notice ? /^\s*<task-notification>\s*<task-id>([\w-]+)<\/task-id>/.exec(input.prompt)?.[1]?.slice(0, MAX_ID) : null
+        settle(s, (ask) => past(ask) && (notice ? ask.id === gone : !atWork(s, ask.id)))
+        if (gone && s.behind) s.behind = s.behind.filter((task) => !(HELPERS.has(task.type) && task.id === gone))
         set(s, 'working')
         break
       }
       case 'PreToolUse':
-        if (late) return applyList(s, input, false, when) ? bump() : false
+        if (late) return applyList(s, input, false, when) || settled ? bump() : false
+        if (s.over && helper) { // at work behind the ended turn
+          if (s.state === 'approval' || s.state === 'waiting') goOn(s) // a request that named no helper
+          else if (!settled) return false
+          break
+        }
+        if (helper && asksItself.has(s)) {
+          if (!settled) return false
+          break
+        }
+        s.over = false
         applyList(s, input, false, when)
         s.tool = toolSummary(input.tool_name, input.tool_input)
         if (s.state !== 'working') set(s, 'working')
@@ -965,14 +1062,26 @@ export function createStore({ now = () => Date.now() } = {}) {
       case 'PostToolUse':
       case 'PostToolUseFailure': {
         const stepChanged = event === 'PostToolUse' && applyList(s, input, true, when) && s.state === 'working'
-        if (!late && (s.state === 'approval' || s.state === 'waiting')) set(s, 'working')
-        else if (!stepChanged) return false // nothing visible changed; avoid waking every glasses poll
+        if (!late && !helper) s.over = false // its own call: a Stop hook sent it on
+        if (!late && (s.state === 'approval' || s.state === 'waiting') && !(helper && asksItself.has(s))) goOn(s)
+        else if (!stepChanged && !settled) return false // nothing visible changed; avoid waking every glasses poll
         break
       }
       case 'Notification': {
         if (late) return false
         const type = input.notification_type ?? ''
         const message = clip(redact(firstLine(input.message)), 200)
+        const asks = type === 'permission_prompt' ? 'approval' : type === 'agent_needs_input' || type === 'elicitation_dialog' ? 'waiting' : null
+        if (asks && helper) {
+          settle(s, (ask) => ask.id === helper)
+          s.asks.push({ id: helper, state: asks, notice: message, at: when })
+          s.since = s.at = now()
+          break
+        }
+        // Claude Code tells of the same request again some seconds later, without the helper's id.
+        if (asks && !held && asking(s)) return false
+        if (held) s.over = false // the session itself asks: a Stop hook sent it on
+        const itself = asks && (held || asksItself.has(s)) // (said again some seconds later)
         if (type === 'permission_prompt') {
           s.notice = message
           set(s, 'approval')
@@ -986,6 +1095,7 @@ export function createStore({ now = () => Date.now() } = {}) {
         } else {
           return false // auth, quota and other notices do not change the session list
         }
+        if (itself) asksItself.add(s)
         break
       }
       case 'Stop':
@@ -998,12 +1108,17 @@ export function createStore({ now = () => Date.now() } = {}) {
         if (late) return bump()
         s.unread = true
         s.notice = ''
+        s.over = Array.isArray(input.background_tasks)
+        s.behind = s.over ? keptBehind(input.background_tasks, s.behind, now()) : []
+        settle(s, (ask) => past(ask) && !atWork(s, ask.id))
         set(s, 'done')
         break
       case 'StopFailure':
         if (late) return false // a newer event: the session went on after it
         s.error = FAILURE[input.error] ?? clip(redact(firstLine(input.error_details ?? input.error ?? '알 수 없는 오류')), 200)
         s.unread = true
+        s.over = false
+        settle(s, (ask) => past(ask) && !atWork(s, ask.id))
         set(s, 'done')
         break
       default:
@@ -1044,6 +1159,43 @@ export function createStore({ now = () => Date.now() } = {}) {
     return !same
   }
 
+  // The Codex app's conversations as their records show them (bridge/codex.mjs): all of them each
+  // time, so one that is not among them any more leaves the list (prune leaves them alone). They
+  // have no hooks: their times are the record's own, not this bridge's clock. since: when they were
+  // looked at before, null for the first look since the bridge started or the setting was turned on.
+  // A turn of a conversation not known here is news only when it ended after that.
+  function applyCodex(views, { since = null } = {}) {
+    const listed = new Set(views.map((v) => v.id))
+    let changed = false
+    for (const [id, s] of sessions) if (s.app === 'codex' && !listed.has(id)) changed = sessions.delete(id) || changed
+    for (const v of views) {
+      const before = sessions.get(v.id)
+      if (before && before.app !== 'codex') continue
+      const s = upsert(v.id, v.cwd)
+      s.app = 'codex'
+      const shown = () => JSON.stringify([s.title, s.project, s.state, s.unread, s.notice, s.prompt, s.answer, s.error, s.turn])
+      const was = before ? shown() : ''
+      const ended = v.state !== 'working'
+      const state = v.state === 'working' ? (v.still ? 'idle' : 'working') : v.state === 'stopped' ? 'idle' : 'done'
+      const news = state === 'done' && (before ? s.turn !== v.turn || s.state !== 'done' : since !== null && v.at > since)
+      s.prompt = clip(redact(firstLine(v.prompt.slice(0, MAX_TITLE * 100))), MAX_TITLE) // (each time: never all of a pasted file)
+      if (v.title) rename(s, v.title)
+      else if (!s.title) s.title = s.prompt
+      // (An answer is cleaned once: megabytes of it take a fifth of a second.)
+      if (ended && (!before || s.turn !== v.turn || s.answerAt !== v.at)) {
+        s.answer = clip(redact(plainText(v.answer.slice(0, MAX_ANSWER * 10))), MAX_ANSWER)
+        s.answerAt = v.at
+      }
+      s.error = v.state === 'failed' ? CODEX_FAILURE[v.error?.kind] ?? (clip(redact(firstLine(v.error?.message)), 200) || '알 수 없는 오류') : ''
+      s.notice = v.still ? STILL : ''
+      s.unread = news || (state === 'done' && s.unread)
+      if (s.state !== state || s.turn !== v.turn || !before) s.since = v.startedAt ?? v.at
+      Object.assign(s, { state, turn: v.turn, at: v.at })
+      if (!before || shown() !== was) changed = true
+    }
+    return changed ? bump() : false
+  }
+
   // The title the app shows, read from the session's transcript (bridge/title.mjs).
   function applyTitle(id, title) {
     const s = sessions.get(id)
@@ -1056,7 +1208,7 @@ export function createStore({ now = () => Date.now() } = {}) {
     const s = sessions.get(id)
     if (!s || (s.state !== 'approval' && s.state !== 'waiting')) return false
     s.notice = ''
-    set(s, 'working')
+    goOn(s)
     return bump()
   }
 
@@ -1067,9 +1219,17 @@ export function createStore({ now = () => Date.now() } = {}) {
     if (!s || s.state === 'working') return false
     s.notice = ''
     s.unread = false
+    s.over = false
     set(s, 'working')
     return bump()
   }
+
+  // A helper's request, held by the bridge, was answered (on the glasses, or on the PC: its hook ended).
+  function helperAnswered(id, helper) {
+    const s = sessions.get(id)
+    return s && settle(s, (ask) => ask.id === helper) ? bump() : false
+  }
+  const helperAsks = (id, helper) => Boolean(sessions.get(id)?.asks?.some((ask) => ask.id === helper))
 
   function markSeen(id) {
     const s = sessions.get(id)
@@ -1089,11 +1249,16 @@ export function createStore({ now = () => Date.now() } = {}) {
     return changed ? bump() : false
   }
 
+  let looked = now() // (load() tells of what ended before)
   function prune() {
     let changed = false
     for (const [id, s] of sessions) {
-      if (now() - s.at > STALE_MS) changed = sessions.delete(id) || changed
+      if (s.app !== 'codex' && now() - s.at > STALE_MS) changed = sessions.delete(id) || changed
     }
+    // Work that no longer counts since the last look: no event says so, and the glasses have to be told.
+    const before = looked
+    looked = now()
+    for (const s of sessions.values()) if (s.over && s.behind.some((task) => endOfTask(task) > before && endOfTask(task) <= looked)) changed = true
     forgetEnded()
     return changed ? bump() : false
   }
@@ -1101,15 +1266,15 @@ export function createStore({ now = () => Date.now() } = {}) {
   // A finished session already read on the glasses needs nothing: it sorts after the working ones.
   // Within a group the session that entered its state last comes first. Not its last tool call:
   // working sessions would swap places under the glasses' cursor every few seconds.
-  const rank = (s) => (s.state === 'done' && !s.unread ? STATE_ORDER.indexOf('working') + 0.5 : STATE_ORDER.indexOf(s.state))
+  const rank = (s) => (shownState(s) === 'done' && !s.unread ? STATE_ORDER.indexOf('working') + 0.5 : STATE_ORDER.indexOf(shownState(s)))
 
   // What the glasses poll: no answer text (that is fetched per session).
   function snapshot() {
     const list = [...sessions.values()]
       .sort((a, b) => rank(a) - rank(b) || (b.since ?? b.at) - (a.since ?? a.at))
       .map((s) => {
-        const { id, project, title, state, at, unread, notice, tool, prompt, error } = s
-        return { id, project, title, state, at, unread, notice, tool, prompt, error, doing: doing(s) }
+        const { id, project, title, at, unread, tool, prompt, error, app } = s
+        return { id, project, title, state: shownState(s), at, unread, notice: asking(s)?.notice ?? s.notice, tool, prompt, error, doing: doing(s), ...(behind(s) ? { behind: behind(s) } : {}), ...(app ? { app } : {}) }
       })
     return { version, now: now(), sessions: list, usage: { fiveHour: usage.fiveHour, weekly: usage.weekly, at: usage.at } }
   }
@@ -1117,10 +1282,15 @@ export function createStore({ now = () => Date.now() } = {}) {
   function session(id) {
     const s = sessions.get(id)
     if (!s) return null
-    const { transcript, steps: _steps, current, tasks, task, fresh, taskFresh, since, eventAt, startAt, promptAt, answerFrom, planAt, taskAt, ...shown } = s
-    return { ...shown, doing: doing(s) }
+    const { transcript, steps: _steps, current, tasks, task, fresh, taskFresh, since, eventAt, startAt, promptAt, answerFrom, planAt, taskAt, turn, over, behind: _behind, asks, ...shown } = s
+    if (!behind(s)) return { ...shown, state: shownState(s), notice: asking(s)?.notice ?? s.notice, doing: doing(s) }
+    // Its last answer can be read meanwhile. Plugins up to 1.2 show of a working session only its request
+    // and its last tool call: they get the answer in the place of that call.
+    return { ...shown, state: 'working', doing: doing(s), behind: behind(s), tool: s.answer || s.tool }
   }
   const transcript = (id) => sessions.get(id)?.transcript ?? null
+  // The last turn of a Codex conversation (null: not known); undefined for any other session.
+  const codexTurn = (id) => (sessions.get(id)?.app === 'codex' ? sessions.get(id).turn ?? null : undefined)
   // When the session's newest prompt started (its hook's time: a typed prompt or a notice that woke
   // it), -Infinity when none with a time is known; null when the session is not in the list (ended,
   // dropped, never seen). Kept across restarts (save, load): for a turn held again after one
@@ -1133,18 +1303,31 @@ export function createStore({ now = () => Date.now() } = {}) {
 
   // Persistence across bridge restarts.
   function save() {
-    return { savedAt: now(), sessions: [...sessions.values()], usage }
+    // What runs behind the turns stands apart: an older PC program put back would send fields of a session
+    // it does not know on to the phone, and it writes this file without them.
+    const behindTurns = []
+    const list = [...sessions.values()].map(({ over, behind: tasks, asks, ...s }) => {
+      if (over || asks?.length || tasks?.length) behindTurns.push({ id: s.id, over: Boolean(over), behind: tasks ?? [], asks: asks ?? [] })
+      return s
+    })
+    return { savedAt: now(), sessions: list, usage, behindTurns }
   }
   function load(data) {
     if (!data || !Array.isArray(data.sessions)) return
-    for (const s of data.sessions) {
-      if (!s?.id || now() - (s.at ?? 0) > STALE_MS) continue
+    for (const saved of data.sessions) {
+      if (!saved?.id || now() - (saved.at ?? 0) > STALE_MS) continue
+      const { over: _over, behind: _behind, asks: _asks, ...s } = saved // (these come from behindTurns, read with care)
       // Saved by an older bridge: no task list yet.
       sessions.set(s.id, { steps: [], current: -1, tasks: {}, task: '', fresh: false, taskFresh: false, since: s.at ?? now(), ...s })
     }
+    for (const kept of Array.isArray(data.behindTurns) ? data.behindTurns : []) {
+      const s = sessions.get(kept?.id)
+      if (s) Object.assign(s, { over: kept.over === true, behind: readBehind(kept.behind, now()), asks: readAsks(kept.asks, now()) })
+    }
     if (data.usage) usage = data.usage
+    looked = now()
     bump()
   }
 
-  return { applyHook, applyStatus, applyUsage, applyTitle, named, resume, wake, touch: bump, markSeen, markAllSeen, prune, snapshot, session, transcript, promptStart, save, load, version: () => version }
+  return { applyHook, applyStatus, applyUsage, applyTitle, applyCodex, codexTurn, named, resume, wake, helperAnswered, helperAsks, touch: bump, markSeen, markAllSeen, prune, snapshot, session, transcript, promptStart, save, load, version: () => version }
 }

@@ -27,6 +27,7 @@ import { dirname, join, parse, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { autostartPlan, autostartState, autostartTarget, autostartUnreadable, removeAutostart, writeAutostart } from './autostart.mjs'
+import { codexLeft } from './codex-send.mjs'
 import { bareOrQuoted, createSettings, defaultStateDir, DENIED, GONE, isLink, leadsNowhere, linkTarget, LOCAL_HEADER, newNonce, NONCE_HEADER, programCommand, PROOF_HEADER, provenByBridge, quoted, readLocalToken, removeFile, removeTree, runnable, STATE_FILES, STATE_FOLDERS, stateDir, statCode, VERSION, workspaceRoot } from './config.mjs'
 import { startDetached } from './detach.mjs'
 import { MAX_DEVICES } from './devices.mjs'
@@ -234,6 +235,7 @@ const WORDS = {
     unPurgeUnparsed: (dir, file) => `지우지 않았습니다: ${dir}. ${file}이 올바른 설정(JSON 객체)이 아니어서 그 안에 남아 있을 수 있는 Session Pager 훅을 확인하지 못했습니다. 그 파일을 고친 뒤 uninstall --purge를 다시 실행하세요.`,
     unPurgeRecord: (dir, record, cmd) => `지우지 않았습니다: ${dir}. Session Pager가 훅을 넣은 설정 파일의 목록(${record})을 읽지 못해 그 파일들을 확인하지 못했습니다. 그 목록을 고치거나, 설정했던 모든 설정 파일에서 Session Pager를 지운 뒤(${cmd}, 다른 포트나 폴더로 설정한 것은 그 값으로) 그 목록을 지우고 uninstall --purge를 다시 실행하세요.`,
     unPurgeAutostart: (dir, file, cmd) => `지우지 않았습니다: ${dir}. 자동 시작 파일(${file})이 아직 이 폴더의 프로그램이나 저장 자료를 쓰는 브리지를 시작합니다. 먼저 ${cmd}로 끈 뒤 uninstall --purge를 다시 실행하세요.`,
+    unCodexLeft: (count, dir, cmds) => `안경에서 Codex 앱으로 보낸 말 ${count}개를 아직 거둬들이지 못했습니다. 그대로 두면 Codex 앱이 나중에 실행할 수 있습니다. ${cmds.start}로 브리지를 다시 켜 1분쯤 두면 거둬들입니다. 그 뒤 ${cmds.again}을 다시 실행하세요. Codex 앱을 이미 지웠다면 그 말은 Codex의 대기열에 남아 있고, 앱을 다시 설치하면 실행될 수 있습니다. 그때는 앱을 열기 전에 브리지를 먼저 켜세요. 그럴 일이 없으면 ${dir} 폴더를 직접 지우면 됩니다.`,
     unPurgeAutostartLeft: (dir, file) => `지우지 않았습니다: ${dir}. 자동 시작 파일(${file})이 남아 있어 이 폴더의 프로그램이나 저장 자료를 쓰는 브리지를 시작할 수 있습니다. 그 파일을 직접 지운 뒤 uninstall --purge를 다시 실행하세요.`,
     unPurgeLink: (dir, real, cmd) => `지우지 않았습니다: ${dir}은 ${real}을 가리키는 링크입니다. 저장한 자료를 지우려면 ${cmd}를 실행한 뒤 링크 ${dir}을 지우세요.`,
     unPurgeNothing: (dir) => `지울 것이 없었습니다: ${dir}이 없습니다.`,
@@ -437,6 +439,7 @@ const WORDS = {
     unPurgeUnparsed: (dir, file) => `Nothing was deleted from ${dir}: ${file} is not valid settings (a JSON object), so the Session Pager hooks that may still be in it could not be checked. Fix that file, then run uninstall --purge again.`,
     unPurgeRecord: (dir, record, cmd) => `Nothing was deleted from ${dir}: ${record}, the list of the settings files Session Pager put hooks in, could not be read, so those files could not be checked. Fix that list; or take Session Pager out of every settings file you set it up in (${cmd}; with its own --port and --state for one set up with others), delete the list, then run uninstall --purge again.`,
     unPurgeAutostart: (dir, file, cmd) => `Nothing was deleted from ${dir}: the autostart file ${file} still starts a bridge that runs the program in this folder or keeps its data in it. Turn it off first (${cmd}), then run uninstall --purge again.`,
+    unCodexLeft: (count, dir, cmds) => `${count === 1 ? 'A phrase' : `${count} phrases`} sent from the glasses to the Codex app could not be taken back yet, and the Codex app may still run ${count === 1 ? 'it' : 'them'} later. Start the bridge again with ${cmds.start} and leave it on for about a minute: that takes ${count === 1 ? 'it' : 'them'} back. Then run ${cmds.again} again. If the Codex app is already gone, ${count === 1 ? 'it stays' : 'they stay'} in Codex's own queue and may run once the app is installed again: start the bridge before you open the app then. If that will not happen, delete the folder ${dir} yourself.`,
     unPurgeAutostartLeft: (dir, file) => `Nothing was deleted from ${dir}: the autostart file ${file} is still there and may start a bridge that runs the program in this folder or keeps its data in it. Delete that file by hand, then run uninstall --purge again.`,
     unPurgeLink: (dir, real, cmd) => `Nothing was deleted: ${dir} is a link to ${real}. To delete the stored data, run ${cmd}, then delete the link ${dir}.`,
     unPurgeNothing: (dir) => `There was nothing to delete: ${dir} is not there.`,
@@ -607,7 +610,7 @@ async function start(ctx) {
     ctx.out(ctx.t.startFailed(join(ctx.dir, 'bridge.log')))
     return 1
   }
-  const { startBridge } = await import('./server.mjs')
+  const { codexFolder, startBridge } = await import('./server.mjs')
   let bridge = null
   const stop = async () => {
     await bridge?.close()
@@ -615,7 +618,7 @@ async function start(ctx) {
   }
   try {
     // key: null = no development key; phones pair with a code and get their own key.
-    bridge = await startBridge({ port: ctx.port, dir: ctx.dir, key: null, quiet: !ctx.flags.has('verbose'), onStop: stop })
+    bridge = await startBridge({ port: ctx.port, dir: ctx.dir, key: null, quiet: !ctx.flags.has('verbose'), codexRoot: codexFolder(), onStop: stop })
   } catch (error) {
     if (error.code !== 'EADDRINUSE') throw error
     const ours = await bridgeStatus(ctx)
@@ -1259,7 +1262,7 @@ function listing(dir) {
 // What only Session Pager writes into a data folder: the pairing, the paired phones, its records
 // and logs. settings.json, state.json and a backup folder are names other programs use too.
 const SESSION_PAGER_ONLY = ['key', 'local-token', 'devices.json', 'claude-dir.json', 'statusline-original.json', 'approval.json', 'usage-off.json',
-  'bridge.log', 'bridge.log.1', 'audit.log', 'audit.log.1', 'usage-cwd']
+  'codex-sends.json', 'bridge.log', 'bridge.log.1', 'audit.log', 'audit.log.1', 'usage-cwd']
 
 // A data folder this run made (it was not there) goes again, with the empty folders above it that
 // the run made with it, up to the part that was there (reach). What cannot go stays.
@@ -1481,6 +1484,10 @@ async function uninstall(ctx) {
   const net = await ctx.deps.tailnet()
   if (net.installed && net.running) await serveOff(ctx)
   if (await bridgeStatus(ctx)) await stop(ctx)
+  // A phrase the bridge could not take back out of the Codex app's queue: what is written down about
+  // it is all that can still take it back, so the data folder stays.
+  const waiting = codexLeft(ctx.dir)
+  if (waiting) ctx.out(ctx.t.unCodexLeft(waiting, ctx.dir, { start: `${commandName(ctx, [ctx.dir])} start${portState(ctx)}`, again: `${commandName(ctx, ctx.values.file ? [ctx.dir, ctx.file] : [ctx.dir])} uninstall${ctx.flags.has('purge') ? ' --purge' : ''}${ctx.values.file ? ` --file ${quoted(ctx.file)}` : ''}${portState(ctx)}` }))
   if (ctx.flags.has('purge') && unread) ctx.out(ctx.t.unPurgeUnread(ctx.dir, ctx.file))
   else if (ctx.flags.has('purge') && failed) ctx.out(ctx.t.unPurgeHooksFailed(ctx.dir, ctx.file))
   else if (ctx.flags.has('purge') && left.ports.length) ctx.out(ctx.t.unPurgeHooksLeft(ctx.dir, ctx.file, left.ports, undoCommands(ctx, ctx.file, left)))
@@ -1545,7 +1552,7 @@ async function uninstall(ctx) {
     } else if (added.length) ctx.out(ctx.t.unPurgeBackupGone)
     nameTheirs(ctx, theirs)
   }
-  else if (ctx.flags.has('purge')) {
+  else if (ctx.flags.has('purge') && !waiting) {
     // The folders the port's hooks kept their data in, when that was another one: named before the
     // question, so that a yes is given knowing where the paired phones are (review 16).
     nameTheirs(ctx, folders.slice(1).filter((dir) => !samePath(dir, ctx.dir)))
@@ -1566,7 +1573,7 @@ async function uninstall(ctx) {
       }
     }
   }
-  ctx.out(unread || failed || unchecked || autoFailed || purgeFailed ? ctx.t.unDoneExcept : ctx.t.unDone)
+  ctx.out(unread || failed || unchecked || autoFailed || purgeFailed || waiting ? ctx.t.unDoneExcept : ctx.t.unDone)
   // A removal that failed is an error (hooks that could not be taken out too, review 14); a purge
   // declined for what still uses the folder is not.
   return unread || failed || autoFailed || purgeFailed ? 1 : 0

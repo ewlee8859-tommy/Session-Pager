@@ -60,7 +60,7 @@ export function stateFromArgs(argv, env = process.env) {
 // tightens what an older version left behind. On Windows the user profile's own access
 // rules do this, and chmod changes nothing there.
 export const STATE_FILES = ['key', 'local-token', 'devices.json', 'settings.json', 'state.json', 'approval.json', 'statusline-original.json', 'claude-dir.json',
-  'usage-off.json', 'revive.json', 'bridge.log', 'bridge.log.1', 'audit.log', 'audit.log.1']
+  'usage-off.json', 'revive.json', 'codex-sends.json', 'bridge.log', 'bridge.log.1', 'audit.log', 'audit.log.1']
 export const STATE_FOLDERS = ['backup', 'usage-cwd', 'guard', 'revive'] // revive: bridge/revive.mjs, takeTry
 export function keepPrivate(dir) {
   if (process.platform === 'win32') return
@@ -364,7 +364,8 @@ export const SAY_HOLDS = ['hour', 'any']
 // backstop. Kept far below the largest timer (about 24.8 days).
 export const TURN_END_HOOK_S = 604_800
 
-const DEFAULTS = { lang: null, say: true, phrases: null, doneHideHours: 12, sayHold: 'hour' }
+// codex: conversations of the Codex desktop app in the list too (bridge/codex.mjs).
+const DEFAULTS = { lang: null, say: true, phrases: null, doneHideHours: 12, sayHold: 'hour', codex: false }
 
 // One phrase as it will be stored, or null when it cannot be a list row.
 export function cleanPhrase(value) {
@@ -396,6 +397,10 @@ export function cleanSettings(patch, risky = () => null) {
     if (!SAY_HOLDS.includes(patch.sayHold)) return { ok: false, error: 'sayHold' }
     value.sayHold = patch.sayHold
   }
+  if ('codex' in patch) {
+    if (typeof patch.codex !== 'boolean') return { ok: false, error: 'codex' }
+    value.codex = patch.codex
+  }
   if ('phrases' in patch) {
     if (patch.phrases === null) value.phrases = null // back to the defaults of the language
     else {
@@ -426,7 +431,7 @@ export function createSettings(dir) {
   // What the bridge works with: defaults filled in.
   function get() {
     const lang = stored.lang ?? osLang()
-    return { lang, say: stored.say, doneHideHours: stored.doneHideHours, sayHold: stored.sayHold, phrases: stored.phrases ?? DEFAULT_PHRASES[lang], customPhrases: stored.phrases !== null }
+    return { lang, say: stored.say, doneHideHours: stored.doneHideHours, sayHold: stored.sayHold, codex: stored.codex, phrases: stored.phrases ?? DEFAULT_PHRASES[lang], customPhrases: stored.phrases !== null }
   }
 
   function set(value) {

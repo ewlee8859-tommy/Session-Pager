@@ -54,6 +54,8 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { appSessionsRoot, archivedIds, createAppSessions } from './app-sessions.mjs'
 import { ASK_HOLD_ANY_MS, ASK_HOLD_MS, HOLD_MS, createApprovals } from './approvals.mjs'
+import { codexHome, codexSupported, createCodexReader } from './codex.mjs'
+import { createCodexSender } from './codex-send.mjs'
 import { AGAIN_HEADER, AT_HEADER, LOCAL_HEADER, LOCAL_TOKEN_FILE, NONCE_HEADER, PROOF_HEADER, TURN_END_HOOK_S, VERSION, bridgeProof, cleanSettings, createSettings, isNonce, keepPrivate,
   stateDir, workspaceRoot, writePrivate } from './config.mjs'
 import { createDevices } from './devices.mjs'
@@ -84,6 +86,7 @@ export const usageDelay = (everyMs, failures) => everyMs * USAGE_BACKOFF[Math.mi
 const WATCHING_MS = 2 * 60_000 // the glasses count as watching for this long after their last poll
 const APPROVAL_WATCH_MS = 40_000 // a request is held for the glasses only if they polled this recently
 const APP_EVERY_MS = 5000 // how often the desktop app's session records are checked for "archived"
+const CODEX_LATE_MS = 60_000 // how long after its end a Codex turn may first be seen here and still be new
 const MAX_LOG = 1024 * 1024
 const PAIR_TRIES_PER_MIN = 10
 const BAD_KEY_DELAY_MS = 250
@@ -209,10 +212,16 @@ function readBytes(req, max = MAX_BODY) {
   })
 }
 
+// The Codex desktop app's folder on this PC, null where this program does not read it.
+export const codexFolder = () => (codexSupported() ? codexHome() : null)
+
 // dump: a folder to write every raw hook/status body to (debugging only; it holds prompts and answers).
 // Only the development workspace uses it: an installed copy ignores it, whatever is asked.
 // key: the development pairing key; null = paired phones only. An installed copy has none
 // unless one is handed in: only the development workspace makes one by itself.
+// The kinds of the work behind an ended turn, for the log: a name bridge/state.mjs does not count shows here.
+const behindKinds = (tasks) => (tasks.length ? ` ${[...new Set(tasks.map((task) => (typeof task?.type === 'string' ? task.type : '?').replace(/[^\w -]/g, '').slice(0, 20)))].slice(0, 8).join(',')}` : '')
+
 export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = workspaceRoot() ? loadKey(dir) : null, now, quiet = false, dump = process.env.SESSION_PAGER_DUMP, titleRoots = [...claudeRoots(), ...savedClaudeDir(dir)],
   // usageCheck: null turns the plan usage check off (tests, e2e). usageEnv: the environment it would
   // run in (bridge/usage.mjs, usageState). usageVersion: what `claude --version` says, for the record
@@ -234,6 +243,12 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   // claudeSessions: the folders of Claude Code's per-process records (remote-ids.mjs), read every
   // appEveryMs on every system; null = do not look. Tests pass null: the default reads the real home.
   claudeSessions = titleRoots.map((root) => join(root, 'sessions')),
+  // codexRoot: the folder of the Codex desktop app's records (bridge/codex.mjs), looked into every
+  // appEveryMs while the setting `codex` is on; null = never. Off unless asked for: whoever starts
+  // the program for the user passes codexFolder().
+  // codexOptions: for tests, what createCodexSender takes besides (its program, its waits), and
+  // usageEveryMs of the reader.
+  codexRoot = null, codexOptions = {},
   // onStop: called for POST /local/stop (the command-line tool's `stop`); without it that route answers 404.
   onStop = null,
   // hosts: names /api/* also answers under, besides addresses, localhost and *.ts.net.
@@ -323,13 +338,13 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     const where = entry.glasses ? 'glasses' : `phone-only(${entry.reason})`
     const picked = entry.picked ? ` -> ${entry.picked}` : ''
     append(auditFile, `${new Date().toISOString()} ${outcome} ${entry.sessionId.slice(0, 8)} ${entry.project} ${where} ${`${entry.summary}${picked}`.replace(/\s+/g, ' ')}\n`)
-    log(`${entry.via === 'stop' ? 'turn-end ask' : 'permission'} ${outcome} ${entry.sessionId.slice(0, 8)} ${entry.tool} ${entry.glasses ? 'glasses' : 'phone-only'}`)
+    log(`${{ stop: 'turn-end ask', codex: 'codex phrase' }[entry.via] ?? 'permission'} ${outcome} ${entry.sessionId.slice(0, 8)} ${entry.tool} ${entry.glasses ? 'glasses' : 'phone-only'}`)
   }
   const holdOfSetting = () => (settings.get().sayHold === 'any' ? ASK_HOLD_ANY_MS : ASK_HOLD_MS)
   const approvals = createApprovals({ holdMs: approvalHoldMs, askHoldMs: askHoldMs ?? holdOfSetting, audit, lang: () => settings.get().lang, onChange: () => {
     store.touch()
     changed()
-  } })
+  }, onHelperAnswered: (id, helper) => store.helperAnswered(id, helper) })
   // A session whose closing question waits for the glasses sorts right after the ones that wait
   // for a tool approval, whatever its own state says (it reads as finished on the PC).
   // A finished or idle session already read leaves the list after the time set on the phone
@@ -342,6 +357,55 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   // session id -> Remote Control id, of listed sessions (refreshRemote). Kept here only, not in the
   // store: so never in state.json, /api/session or /api/info.
   let remote = new Map()
+  // Conversations of the Codex desktop app: their records are read while the setting is on, and a
+  // phrase goes through the app's own queue (bridge/codex-send.mjs). What an earlier run left in
+  // that queue is taken back whether or not the setting is on.
+  const codexReader = codexRoot ? createCodexReader({ home: codexRoot, usageEveryMs: codexOptions.usageEveryMs, ...(now ? { now } : {}) }) : null
+  const codexSender = codexRoot ? createCodexSender({ dir, home: codexRoot, log, version: VERSION, ...codexOptions, onChange: (thread, state) => {
+    if (state !== 'sending') audit(state, codexEntry(thread))
+    if (state === 'sent') refreshCodex() // its turn has begun: working, at once
+    store.touch()
+    changed()
+  } }) : null
+  const codexEntry = (id, picked) => ({ sessionId: id, project: store.session(id)?.project ?? '-', glasses: true, summary: 'codex', picked, via: 'codex', tool: 'codex' })
+  const codexOn = () => codexReader !== null && settings.get().codex
+  const codexNow = () => now?.() ?? Date.now()
+  let codexUsage = null
+  let codexShown = ''
+  let codexSeen = null // when they were looked at last; null: not since the start, or since it was turned on
+  function refreshCodex() {
+    let views = []
+    if (codexOn()) {
+      try {
+        views = codexReader.poll()
+      } catch (error) {
+        return logRepeated(`codex records unreadable (${error.code ?? error.name})`)
+      }
+    }
+    // A new conversation is found some seconds late (codex.mjs, RESCAN_MS).
+    const updated = store.applyCodex(views, { since: codexSeen === null ? null : codexSeen - CODEX_LATE_MS })
+    codexSeen = codexOn() ? codexNow() : null
+    codexUsage = codexOn() ? codexReader.usage() : null
+    // What the glasses show and no record tells by itself: the usage and its age in hours, and the
+    // conversations that take no phrase any more because the time for it is over.
+    const shown = codexOn() ? JSON.stringify([codexUsage, codexUsage.at && Math.floor((codexNow() - codexUsage.at) / 3_600_000), codexSayable(store.snapshot().sessions)]) : ''
+    const other = shown !== codexShown
+    codexShown = shown
+    if (other) store.touch()
+    if (updated || other) changed()
+  }
+  // The time the owner allows for a phrase (sayHold) counts for these as for Claude's turns: from
+  // the turn's end, by its record.
+  const codexLate = (endedAt) => codexNow() - endedAt > holdOfSetting()
+  // The listed conversations whose last turn has ended, with that turn: they take a phrase.
+  function codexSayable(list) {
+    const out = {}
+    for (const s of list) {
+      const turn = s.app === 'codex' && s.state !== 'working' && !s.notice && !codexLate(s.at) && !codexSender.busy(s.id) ? store.codexTurn(s.id) : null
+      if (turn) out[s.id] = turn
+    }
+    return out
+  }
 
   // '폰에서 직접 입력' asks, by session: in memory only, with no id but the session's and no text
   // (review PI-3, PI-4, PI-8). at: the server time of the ask's 200. outcome: null while no result
@@ -513,8 +577,30 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     const canAsk = say && phonePaired()
     const phoneAsk = canAsk ? approvals.sayable().filter((id) => remote.has(id) && phoneBlock(id, t) === null) : []
     const phoneAskedAt = canAsk ? Object.fromEntries(snap.sessions.flatMap((s) => (phoneBlock(s.id, t) === 'recent' ? [[s.id, phoneAsks.get(s.id).at]] : []))) : {}
+    // codex: null while it is off (or cannot be on). say: the conversations that take a phrase, each
+    // with its ended turn; sent: what became of a phrase sent lately. Apart from sayable, sayIds
+    // and endIds on purpose: plugins up to 1.2 show a phrase as sent once this PC took it, and for
+    // these that is known only when the conversation's record has it. usage: Codex's plan, apart
+    // from Claude's for the same reason.
+    const codex = codexOn() ? { say: say ? codexSayable(snap.sessions) : {}, sent: codexSender.state(), usage: codexUsage } : null
     return { ...snap, approvals: list, glassesApproval, lang: current.lang, say, phrases: say ? sendable() : [], sayable: say ? approvals.sayable() : [], sayIds: say ? approvals.sayIds() : {}, endIds,
-      remoteIds, phoneAsk, phoneAsked: phoneAskedAt }
+      remoteIds, phoneAsk, phoneAsked: phoneAskedAt, codex }
+  }
+  // A phrase for a Codex conversation: [status, error]. Only for the ended turn the glasses showed
+  // (entry, never left out), looked at again now: behind a running turn it would wait in the queue and be taken back.
+  function sayToCodex(id, text, entry) {
+    if (!codexOn()) return [409, 'off']
+    if (codexSender.busy(id)) return [409, 'busy']
+    const at = codexReader.look(id)
+    if (!at) return [404, 'no session']
+    if (at.state === 'working' || !at.turn || entry !== at.turn) {
+      refreshCodex()
+      return [409, 'moved on']
+    }
+    if (codexLate(at.at)) return [409, 'late']
+    if (!codexSender.send(id, text, { path: at.path, from: at.from })) return [500, 'not sent']
+    audit('said', codexEntry(id, text))
+    return [202, null]
   }
   const hiddenCount = () => {
     const snap = store.snapshot()
@@ -848,7 +934,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     return {
       app: 'session-pager', version: VERSION, lang: current.lang, say: current.say, phrases: current.phrases, customPhrases: current.customPhrases,
       refusedPhrases: current.phrases.filter((p) => askPhoneOnlyReason(p)),
-      doneHideHours: current.doneHideHours, sayHold: current.sayHold, glassesApproval, owner: fromOwner(req), loginKnown: approvalLogin === false || ownerLogin !== null,
+      doneHideHours: current.doneHideHours, sayHold: current.sayHold, codex: codexReader ? current.codex : null, glassesApproval, owner: fromOwner(req), loginKnown: approvalLogin === false || ownerLogin !== null,
       device: device ? { id: device.id, name: device.name } : null, devices: devices.list().length,
     }
   }
@@ -950,12 +1036,12 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           writeFileSync(join(dumpDir, `${Date.now()}-${path === '/hook' ? input.hook_event_name : 'status'}.json`), raw)
         }
         const at = path === '/hook' ? hookAt(req) : null
-        const updated = path === '/hook' ? store.applyHook(input, at) : store.applyStatus(input)
-        log(`${path === '/hook' ? input.hook_event_name : 'status'} ${String(input.session_id ?? '').slice(0, 8)} ${raw.length}B${path === '/status' ? (input.rate_limits ? ' limits' : ' no-limits') : ''}${updated ? ' *' : ''}`)
+        const updated = path === '/hook' ? store.applyHook(input, at, { holds: (helper) => approvals.holds(input.session_id, helper) }) : store.applyStatus(input)
+        log(`${path === '/hook' ? input.hook_event_name : 'status'} ${String(input.session_id ?? '').slice(0, 8)} ${raw.length}B${path === '/status' ? (input.rate_limits ? ' limits' : ' no-limits') : ''}${input.hook_event_name === 'Stop' && Array.isArray(input.background_tasks) ? ` behind=${input.background_tasks.length}${behindKinds(input.background_tasks)}` : ''}${updated ? ' *' : ''}`)
         if (updated) changed()
         if (path === '/hook') {
           noteWrapUp(input, at, hookTimeBad(req))
-          approvals.sessionEvent(input, at) // the session moved on: its pending requests are over
+          approvals.sessionEvent(input, at, (helper) => store.helperAsks(input.session_id, helper)) // the session moved on: its pending requests are over
           notePhone(input, at)
           void lookUpTitle(input)
         }
@@ -991,7 +1077,8 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         const { entry, wait } = approvals.add(input, { glasses: !reason, reason, hookAt: at })
         audit('requested', entry)
         // The session list shows it as waiting: '승인 대기' for a tool, '입력 대기' for a question.
-        if (store.applyHook({ session_id: input.session_id, cwd: input.cwd, hook_event_name: 'Notification',
+        // With the helper that asks, if one does: its request stands apart from what the session does.
+        if (store.applyHook({ session_id: input.session_id, cwd: input.cwd, agent_id: input.agent_id, hook_event_name: 'Notification',
           notification_type: entry.kind === 'question' ? 'elicitation_dialog' : 'permission_prompt', message: entry.summary }, at, { held: true })) changed()
         // The hook went away first (answered on the PC, or its own timeout): nothing left to decide.
         res.on('close', () => {
@@ -1377,6 +1464,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
             settings.set(checked.value)
             log(`settings changed: ${Object.keys(checked.value).join(', ') || 'nothing'}`)
             if ('sayHold' in checked.value) approvals.rehold()
+            if ('codex' in checked.value || 'sayHold' in checked.value) refreshCodex()
             if (checked.value.say === false) approvals.releaseHeld('phrases turned off', { asks: false, open: true })
             else if (!sendable().length) approvals.releaseHeld('no phrases', { asks: false, open: true })
             store.touch()
@@ -1419,6 +1507,12 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
             if (askPhoneOnlyReason(body.text)) return send(res, 409, { error: 'risky' })
             // The turn the glasses showed (plugins from 1.0.0 send it): a later turn takes none.
             if (body.entry !== undefined && (typeof body.entry !== 'string' || !/^[\w-]{1,40}$/.test(body.entry))) return send(res, 400, { error: 'entry' })
+            if (store.codexTurn(sessionId) !== undefined) {
+              const [status, error] = sayToCodex(sessionId, body.text, body.entry)
+              log(`codex-say ${status} ${sessionId.slice(0, 8)}${error ? ` ${error}` : ''}`)
+              // 202: under way. Whether it got in stands in the snapshot (codex.sent).
+              return send(res, status, error ? { error } : { ok: true, pending: true })
+            }
             const result = approvals.say(sessionId, body.text, body.entry ?? null)
             log(`say ${result.status} ${sessionId.slice(0, 8)}`)
             if (result.status !== 200) return send(res, result.status, { error: result.error })
@@ -1433,13 +1527,16 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           if (result.status !== 200) return send(res, result.status, { error: result.error })
           // Answered on the glasses: show the session as working again at once.
           if (result.entry.via === 'stop') turnGoesOn(result.entry.sessionId)
-          const woke = result.entry.via === 'stop' ? store.wake(result.entry.sessionId) : store.resume(result.entry.sessionId)
+          const woke = result.entry.via === 'stop' ? store.wake(result.entry.sessionId) : !result.entry.helper && store.resume(result.entry.sessionId)
           if (woke) changed()
           return send(res, 200, { ok: true })
         }
         const match = path.match(/^\/api\/(session|seen|history)\/([\w-]{1,80})$/)
         if (match && req.method === 'GET' && match[1] === 'session') {
           const s = store.session(match[2])
+          // Plugins up to 1.2 say 'seen' only of a finished session: opening one that waits for its own work
+          // is reading its answer.
+          if (s?.behind && store.markSeen(match[2])) changed()
           return s ? send(res, 200, { now: Date.now(), session: localizeSession(s, lang) }) : send(res, 404, { error: 'no session' })
         }
         if (match && req.method === 'GET' && match[1] === 'history') {
@@ -1494,6 +1591,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   const deviceTimer = setInterval(() => devices.flush(), 60_000)
   const appTimer = appSessions ? setInterval(dropArchived, appEveryMs) : null
   const remoteTimer = claudeSessions?.length ? setInterval(refreshRemote, appEveryMs) : null
+  const codexTimer = codexReader ? setInterval(() => codexOn() && refreshCodex(), appEveryMs) : null
 
   try {
     await new Promise((ok, fail) => {
@@ -1505,6 +1603,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     clearInterval(deviceTimer)
     clearInterval(appTimer)
     clearInterval(remoteTimer)
+    clearInterval(codexTimer)
     clearInterval(usageTimer)
     clearInterval(heldTimer)
     throw error
@@ -1521,6 +1620,8 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   if (devices.dropped()) log(`forgot ${devices.dropped()} phone(s) paired by an older version: pair them again`)
   if (appSessions) dropArchived() // sessions archived while the bridge was off
   if (remoteTimer) refreshRemote()
+  refreshCodex() // off: conversations listed before leave the list
+  void codexSender?.resume()
 
   return {
     port: actualPort,
@@ -1542,8 +1643,10 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
       devices.flush()
       clearInterval(appTimer)
       clearInterval(remoteTimer)
+      clearInterval(codexTimer)
       clearInterval(usageTimer)
       clearInterval(heldTimer)
+      const codexClosed = codexSender?.close() // a phrase that has not got in is taken back first
       // Every waiting Stop hook is told to ask the next bridge (bridge/stop-hook.mjs); every other
       // waiting hook gets "no decision".
       closing = true
@@ -1553,6 +1656,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         clearTimeout(ask.timer)
         clearTimeout(ask.grace)
       }
+      await codexClosed // (its last word is saved and told below)
       // A save still due is made now: the next bridge reads what this one last knew (a turn held
       // again checks the session's last prompt in it: heldAgain).
       if (saveTimer) saveNow()
@@ -1572,7 +1676,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const port = Number(arg('--port') ?? DEFAULT_PORT)
   const dir = arg('--state') ? resolve(arg('--state')) : STATE_DIR
   // The development key exists only in the development workspace (startBridge's default).
-  const bridge = await startBridge({ port, dir, ...(process.argv.includes('--no-dev-key') ? { key: null } : {}) })
+  const bridge = await startBridge({ port, dir, codexRoot: codexFolder(), ...(process.argv.includes('--no-dev-key') ? { key: null } : {}) })
   const stop = async () => {
     await bridge.close()
     process.exit(0)
