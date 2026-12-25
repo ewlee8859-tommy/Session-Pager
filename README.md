@@ -9,7 +9,10 @@ This folder is the PC half. It runs on the computer where Claude Code runs and t
 own phone, over your own Tailscale network. The glasses half is the **Session Pager** plugin in the
 Even app.
 
-Session Pager is an independent project. It is not an official app of Anthropic or Even Realities.
+It can show the conversations of the Codex desktop app too, if you turn that on (Windows; see
+[Codex conversations](#codex-conversations-windows)).
+
+Session Pager is an independent project. It is not an official app of Anthropic, OpenAI or Even Realities.
 
 한국어 안내는 [README.ko.md](README.ko.md)에 있습니다.
 
@@ -164,6 +167,34 @@ needs no PC).
   and the copies the desktop app and editor extensions carry) is 2.1.332 or later, as older
   versions do not know that hook; setup says when it leaves it out.
 
+## Codex conversations (Windows)
+
+*Show Codex conversations* on the phone page is off at first. Turn it on, and the conversations you
+opened in the Codex desktop app on this PC stand on a side of their own beside Claude Code's, with
+how much of your Codex plan is used. It needs plugin 1.3.0 and PC program 1.3.0; answering
+questions needs 1.4.0 of both.
+
+- **What you see.** Conversations used in the last 12 hours: the last prompt and answer, and a
+  question Codex left with its choices. Conversations of the terminal, an editor or helper agents
+  are not shown.
+- **What you can send.** To a conversation whose turn has ended: a quick phrase, or the answer to a
+  question it left. The choices of a question about something on the risky list cannot be picked on
+  the glasses; answer it in the Codex app. A quick phrase can still be sent to that conversation, and
+  Codex may take it as a yes. While Codex works, nothing can be sent.
+- **Codex runs it with its own permissions.** What you send is a prompt like one you type. Session
+  Pager's guard and its approval on the glasses are for Claude Code: they do not reach Codex, and
+  nothing asks you on the glasses before Codex runs a command. If Codex is set to ask for no
+  approval, a phrase such as "Continue" can lead to anything it is allowed to do. Check the
+  permissions in the Codex app before you turn this on.
+- **How it gets there.** The PC program puts the text in the queue Codex keeps for that
+  conversation, with the Codex program that comes with the desktop app. The app must be running and
+  have the conversation loaded. If the text is not taken within about 20 seconds, the PC program takes
+  it back and the glasses say so. When it cannot be taken back, the glasses say that it is not known
+  whether it got in: check the Codex app, which may still run it later. The queue is an experimental part of Codex: a Codex update may stop this.
+- **On your iPhone.** *Open in the ChatGPT app* on the phone page opens the address of that
+  conversation at chatgpt.com. What it shows on every phone and account has not been checked.
+- It uses your Codex usage, like a prompt you type.
+
 ## When you are away from the PC
 
 ### Keep the PC awake
@@ -308,7 +339,8 @@ without it.
 
 - Session titles, prompts, answers, task-list steps and commands go from the PC to your phone and glasses only.
   They travel inside your Tailscale network (WireGuard) and over HTTPS. Nothing is sent to the
-  developer, to Even Realities' servers by this plugin, or to any third party.
+  developer, to Even Realities' servers by this plugin, or to any third party. What you send from the glasses goes
+  to Claude Code or Codex, which sends it to its own provider like a prompt you type.
 - Text that looks like a credential (keys, tokens, passwords) is masked on the PC before it
   leaves.
 - For *Type on your phone*, the PC program hands the session a fixed request line with no text
@@ -320,6 +352,12 @@ without it.
   the PC (`<number>.json`), in `~/.claude/sessions` and in the `sessions` folder of
   `CLAUDE_CONFIG_DIR` and of the Claude Code folder recorded at setup. It never opens the key
   files next to them, and the id stays out of the data folder and the logs.
+- While *Show Codex conversations* is on, the PC program reads the records the Codex app keeps in
+  `~/.codex` (or `CODEX_HOME`) and never changes them: the shown conversations, the first line of
+  every other record to tell whose it is, and the plan usage numbers. It does not open Codex's
+  sign-in file. In the data folder it keeps the shown conversations in the session list, the ids of
+  a phrase on its way in `codex-sends.json`, and what you sent in the audit log. The
+  [privacy policy](https://ewlee8859-tommy.github.io/Session-Pager/privacy.html) has the details.
 - The PC program listens on `127.0.0.1` only. It refuses anything that arrives through
   Tailscale Funnel (the public internet), and `session-pager pair` gives no code while Funnel is
   on for its port.
