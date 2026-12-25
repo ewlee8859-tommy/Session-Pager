@@ -161,6 +161,8 @@ const EXACT = new Map([
   ['Tailscale 계정 확인 불가', 'Tailscale account not verified'],
   ['안경이 연결되기 전에 온 요청', 'asked before the glasses connected'],
   ['질문 형식', 'question format'],
+  ['멈춘 작업의 질문', 'left by a turn that was stopped'],
+  ['보낼 수 있는 시간 지남', 'the time to send ran out'],
   ['여러 개 고르는 질문', 'multi-select question'],
   ['계획 승인', 'plan approval'],
   ['외부 연결 도구', 'connector tool'],
@@ -221,14 +223,14 @@ export function toEn(text) {
 // `tool` holds that turn's answer: state.mjs, session().)
 const mask = (text) => (typeof text === 'string' ? text.replaceAll('[가림]', '[hidden]') : text)
 const session = (s) => ({ ...s, project: toEn(s.project), tool: s.behind ? mask(s.tool) : toEn(s.tool), prompt: toEn(s.prompt), error: toEn(s.error), notice: EXACT.get(s.notice) ?? mask(s.notice),
-  ...(s.behind ? { doing: behindLine(s.behind, 'en') } : {}), ...(typeof s.answer === 'string' ? { answer: mask(s.answer) } : {}) })
+  ...(s.behind ? { doing: behindLine(s.behind, 'en') } : s.app === 'codex' && s.doing ? { doing: mask(s.doing) } : {}), ...(typeof s.answer === 'string' ? { answer: mask(s.answer) } : {}) })
 const approval = (a) => ({ ...a, project: toEn(a.project), summary: toEn(a.summary), reason: toEn(a.reason), detail: mask(a.detail),
   questions: (a.questions ?? []).map((q) => ({ ...q, question: mask(q.question) })) })
 
 // A snapshot or one session, in the language the phone asked for.
 export function localizeSnapshot(snap, lang) {
   if (lang !== 'en') return snap
-  return { ...snap, sessions: snap.sessions.map(session), approvals: (snap.approvals ?? []).map(approval) }
+  return { ...snap, sessions: snap.sessions.map(session), approvals: (snap.approvals ?? []).map(approval), ...(snap.codex ? { codex: { ...snap.codex, asks: snap.codex.asks.map(approval) } } : {}) }
 }
 export const localizeSession = (s, lang) => (lang === 'en' && s ? session(s) : s)
 export const localizeItems = (items, lang) => (lang === 'en' ? items.map((item) => ({ ...item, text: mask(item.text) })) : items)

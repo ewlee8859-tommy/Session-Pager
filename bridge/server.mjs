@@ -54,7 +54,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { appSessionsRoot, archivedIds, createAppSessions } from './app-sessions.mjs'
 import { ASK_HOLD_ANY_MS, ASK_HOLD_MS, HOLD_MS, createApprovals } from './approvals.mjs'
-import { codexHome, codexSupported, createCodexReader } from './codex.mjs'
+import { codexHome, codexReply, codexSupported, createCodexReader } from './codex.mjs'
 import { createCodexSender } from './codex-send.mjs'
 import { AGAIN_HEADER, AT_HEADER, LOCAL_HEADER, LOCAL_TOKEN_FILE, NONCE_HEADER, PROOF_HEADER, TURN_END_HOOK_S, VERSION, bridgeProof, cleanSettings, createSettings, isNonce, keepPrivate,
   stateDir, workspaceRoot, writePrivate } from './config.mjs'
@@ -65,10 +65,10 @@ import { readHistory, readTurnEnd } from './history.mjs'
 import { glassesLine, isLang, localizeItems, localizeSession, localizeSnapshot } from './i18n.mjs'
 import { createRemoteIds } from './remote-ids.mjs'
 import { phoneOnlyReason } from './rules.mjs'
-import { createStore } from './state.mjs'
+import { createStore, shownAsks } from './state.mjs'
 import { answerLine } from './stop-hook.mjs'
 import { tailnetLogin } from './tailscale.mjs'
-import { WRAP_UP, askPhoneOnlyReason, turnEndQuestion, wrapUpAsk } from './turn-ask.mjs'
+import { MAX_CHOICES, WRAP_UP, askPhoneOnlyReason, choicesPhoneOnlyReason, turnEndQuestion, wrapUpAsk } from './turn-ask.mjs'
 import { claudeEnv, claudeRoots, savedClaudeDir, transcriptTitle } from './title.mjs'
 import { claudeVersion, runUsageCommand, usageState, writeUsageOff } from './usage.mjs'
 
@@ -372,6 +372,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   const codexNow = () => now?.() ?? Date.now()
   let codexUsage = null
   let codexShown = ''
+  let codexAsked = new Map() // conversation -> what its ended turn asked (codexChoices)
   let codexSeen = null // when they were looked at last; null: not since the start, or since it was turned on
   function refreshCodex() {
     let views = []
@@ -383,6 +384,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
       }
     }
     // A new conversation is found some seconds late (codex.mjs, RESCAN_MS).
+    codexAsked = new Map(views.filter((v) => v.state !== 'working' && v.asks.length).map((v) => [v.id, codexChoices(v, codexAsked.get(v.id))]))
     const updated = store.applyCodex(views, { since: codexSeen === null ? null : codexSeen - CODEX_LATE_MS })
     codexSeen = codexOn() ? codexNow() : null
     codexUsage = codexOn() ? codexReader.usage() : null
@@ -405,6 +407,27 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
       if (turn) out[s.id] = turn
     }
     return out
+  }
+  // Of the questions an ended turn left open, those with choices to pick from, and why the glasses may
+  // not answer them (null: they may). None about something risky, as with Claude's: a pick is a go-ahead,
+  // and Codex asks for no approval of what follows. `before`: what it was at the last look.
+  function codexChoices({ turn, state, asks, answer }, before = null) {
+    if (before && before.from === asks && before.answer === answer && before.state === state && before.turn === turn) return before
+    const some = asks.filter((q) => q.options.length)
+    const reason = !some.length ? null : state !== 'done' ? '멈춘 작업의 질문'
+      : choicesPhoneOnlyReason(some, answer) ?? (some.some((q) => q.options.length > MAX_CHOICES) ? '질문 형식' : null)
+    return { turn, state, from: asks, answer, asks: some, reason }
+  }
+  // As requests of the listed conversations. The id is the turn. All of them are read under its answer
+  // (state.mjs, withAsks), so one that cannot be answered here is listed too, with the reason.
+  function codexAsks(list) {
+    const turns = codexSayable(list)
+    return list.flatMap((s) => {
+      const left = s.state === 'working' ? undefined : codexAsked.get(s.id)
+      if (!left?.asks.length || codexSender.busy(s.id)) return []
+      const reason = !glassesApproval ? '안경 승인 꺼짐' : left.reason ?? (turns[s.id] === left.turn ? null : '보낼 수 있는 시간 지남')
+      return [{ id: left.turn, sessionId: s.id, project: s.project, kind: 'question', via: 'codex', tool: '', summary: '', detail: '', questions: shownAsks(left.asks), at: s.at, glasses: reason === null, reason: reason ?? '' }]
+    })
   }
 
   // '폰에서 직접 입력' asks, by session: in memory only, with no id but the session's and no text
@@ -555,7 +578,8 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     const hideMs = current.doneHideHours * 60 * 60_000
     snap.sessions = snap.sessions.filter((s) => !hidden(s, snap.now, hideMs))
     const list = approvals.list()
-    const asking = new Set(list.filter((a) => a.via === 'stop' && a.glasses).map((a) => a.sessionId))
+    const asks = codexOn() ? codexAsks(snap.sessions) : []
+    const asking = new Set([...list.filter((a) => a.via === 'stop'), ...asks].filter((a) => a.glasses).map((a) => a.sessionId))
     if (asking.size) {
       const rank = (s) => (s.state === 'approval' ? 0 : asking.has(s.id) ? 1 : 2)
       snap.sessions = snap.sessions.map((s, i) => [s, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([s]) => s)
@@ -581,14 +605,23 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     // with its ended turn; sent: what became of a phrase sent lately. Apart from sayable, sayIds
     // and endIds on purpose: plugins up to 1.2 show a phrase as sent once this PC took it, and for
     // these that is known only when the conversation's record has it. usage: Codex's plan, apart
-    // from Claude's for the same reason.
-    const codex = codexOn() ? { say: say ? codexSayable(snap.sessions) : {}, sent: codexSender.state(), usage: codexUsage } : null
+    // from Claude's for the same reason. asks: questions with choices, in the form of `approvals` and
+    // apart from them too: plugins up to 1.3 would show a pick as taken at once.
+    const codex = codexOn() ? { say: say ? codexSayable(snap.sessions) : {}, asks, sent: codexSender.state(), usage: codexUsage } : null
     return { ...snap, approvals: list, glassesApproval, lang: current.lang, say, phrases: say ? sendable() : [], sayable: say ? approvals.sayable() : [], sayIds: say ? approvals.sayIds() : {}, endIds,
       remoteIds, phoneAsk, phoneAsked: phoneAskedAt, codex }
   }
   // A phrase for a Codex conversation: [status, error]. Only for the ended turn the glasses showed
   // (entry, never left out), looked at again now: behind a running turn it would wait in the queue and be taken back.
   function sayToCodex(id, text, entry) {
+    const at = codexEnded(id, entry)
+    if (Array.isArray(at)) return at
+    if (!codexSender.send(id, text, { path: at.path, from: at.from })) return [500, 'not sent']
+    audit('said', codexEntry(id, text))
+    return [202, null]
+  }
+  // The conversation as its record has it now, or why nothing goes to it: [status, error].
+  function codexEnded(id, entry) {
     if (!codexOn()) return [409, 'off']
     if (codexSender.busy(id)) return [409, 'busy']
     const at = codexReader.look(id)
@@ -597,9 +630,21 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
       refreshCodex()
       return [409, 'moved on']
     }
-    if (codexLate(at.at)) return [409, 'late']
-    if (!codexSender.send(id, text, { path: at.path, from: at.from })) return [500, 'not sent']
-    audit('said', codexEntry(id, text))
+    return codexLate(at.at) ? [409, 'late'] : at
+  }
+  // A question Codex left with choices, picked on the glasses: which option of each question (answers),
+  // by the questions this program reads in the record now. It goes the way of a phrase, in the form the
+  // app itself sends an answer in: the app then takes the question for answered.
+  function answerCodex(id, answers, entry) {
+    const at = codexEnded(id, entry)
+    if (Array.isArray(at)) return at
+    const { asks, reason } = codexChoices(at)
+    if (!asks.length) return [409, 'moved on']
+    if (reason) return [409, 'risky']
+    const picked = Array.isArray(answers) && answers.length === asks.length ? asks.map((q, i) => (Number.isInteger(answers[i]) ? q.options[answers[i]] : undefined)) : [undefined]
+    if (picked.includes(undefined)) return [400, 'answers']
+    if (!codexSender.send(id, codexReply(asks, picked), { path: at.path, from: at.from })) return [500, 'not sent']
+    audit('answered', codexEntry(id, picked.join(', ')))
     return [202, null]
   }
   const hiddenCount = () => {
@@ -1500,6 +1545,14 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
               store.touch()
               changed()
               return send(res, 200, { ok: true })
+            }
+            // Picks for the questions of a Codex conversation: a number for each, never a text.
+            if (body.answers !== undefined) {
+              if (body.text !== undefined || typeof body.entry !== 'string' || !/^[\w-]{1,40}$/.test(body.entry)) return send(res, 400, { error: 'entry' })
+              if (!glassesApproval) return send(res, 409, { error: 'off' })
+              const [status, error] = store.codexTurn(sessionId) === undefined ? [404, 'no session'] : answerCodex(sessionId, body.answers, body.entry)
+              log(`codex-answer ${status} ${sessionId.slice(0, 8)}${error ? ` ${error}` : ''}`)
+              return send(res, status, error ? { error } : { ok: true, pending: true })
             }
             if (!glassesApproval || !current.say) return send(res, 409, { error: 'off' })
             // Only a phrase the owner stored on the settings page: the phone sends no free text.

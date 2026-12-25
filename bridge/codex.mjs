@@ -8,6 +8,10 @@
 //   event_msg turn_aborted     { turn_id }                               it was stopped
 //   event_msg item_completed   { item: { type: 'UserMessage', client_id, content } }   what was asked
 //   event_msg user_message     { message }                               the same, older versions
+//   event_msg item_completed   { item: { type: 'AgentMessage', id, questions: [{ title, options }] } }
+//                              a question with choices. Codex does not wait for the answer: it goes on
+//                              working (29 s to 2.4 h more in 23 of 23 seen), and the answer is a message
+//                              of the user's like any other
 //   event_msg token_count      { rate_limits }                           how much of the plan is used
 // The format is Codex's own and not documented. The records are only read, never written, and
 // anything unexpected means "nothing known" about that conversation.
@@ -32,7 +36,7 @@ const PARSE_BYTES = 2 * 1024 * 1024 // a longer line is not parsed (a picture pa
 const RESCAN_MS = 15_000 // new and removed records are looked for this often
 const USAGE_MS = 60_000 // the plan's usage is looked up this often
 const USAGE_BYTES = 4 * 1024 * 1024 // how far back in a record (it stands at most 6 KB from the end in 110 of them)
-const USAGE_WINDOWS = { fiveHour: 300, weekly: 7 * 24 * 60 } // minutes; what the glasses have a name for
+const USAGE_WINDOWS = { fiveHour: 300, weekly: 7 * 24 * 60, month: 30 * 24 * 60 } // minutes; what the glasses have a name for (month: the only one of the free plan, seen 2026-12-25)
 const USAGE_WORK = 8 * 1024 * 1024 // one look reads about this much and at most one record more (opening one counts as FIRST_BYTES): the bridge does nothing else meanwhile, and Claude Code's hooks wait 3.5 s for it
 const AHEAD_MS = 60_000 // the clock was set when it moved this much by itself; a time further ahead than this was written while it was wrong
 export const KEEP_MS = 12 * 60 * 60_000 // conversations with nothing newer are not listed (state.mjs, STALE_MS)
@@ -43,6 +47,8 @@ const ENDS = [Buffer.from('"type":"task_complete"'), Buffer.from('"type":"turn_a
 const MARKS = [STARTED, ...ENDS]
 const COUNTED = [Buffer.from('"type":"token_count"')]
 const ASKED = [Buffer.from('"type":"UserMessage"'), Buffer.from('"type":"user_message"')]
+const SPOKEN = Buffer.from('"type":"AgentMessage"')
+const QUESTIONS = Buffer.from('"questions":[{') // (in a text its quotes would be escaped)
 const EVENT = Buffer.from('"type":"event_msg"')
 const NEWLINE = 10
 
@@ -83,10 +89,11 @@ const time = (text) => {
 }
 const stampOf = (head) => time(/"timestamp":"([^"]{10,40})"/.exec(head.toString('latin1'))?.[1])
 
-// Of a line too long to be read (an answer of megabytes): its kind and turn, from its beginning.
-// Without this the turn would never end here.
+// Of a line too long to be read (an answer of megabytes, a message with pictures): its kind and turn,
+// from its beginning. Without this the turn would never end here, and a question stay unanswered.
 function parseHead(head) {
   const text = head.toString('latin1')
+  if (/"type":"event_msg","payload":\{"type":"(?:item_completed"[^{}]*"item":\{"type":"UserMessage"|user_message")/.test(text)) return { at: stampOf(head), payload: { type: 'user_message' } }
   const type = /"type":"event_msg","payload":\{"type":"(task_started|task_complete|turn_aborted)"/.exec(text)?.[1] // its own, not one deeper in it
   return type ? { at: stampOf(head), payload: { type, turn_id: /"turn_id":"([\w-]{1,80})"/.exec(text)?.[1] ?? null } } : null
 }
@@ -111,9 +118,10 @@ function lastEvent(fd, floor, end, marks, take) {
     const from = Math.max(floor, to - bytes)
     const buffer = slice(fd, from, Math.min(end, to + overlap))
     let limit = buffer.length
+    const next = marks.map(() => Infinity) // where each mark stands last before `limit`: looked for once per hit
     for (;;) {
-      let at = -1
-      for (const mark of marks) at = Math.max(at, limit > 0 ? buffer.lastIndexOf(mark, limit - 1) : -1)
+      for (const [i, mark] of marks.entries()) if (next[i] >= limit) next[i] = limit > 0 ? buffer.lastIndexOf(mark, limit - 1) : -1
+      const at = Math.max(...next)
       if (at === -1) break
       limit = at
       const mark = from + at
@@ -133,9 +141,6 @@ function lastEvent(fd, floor, end, marks, take) {
   }
   return null
 }
-// The last turn event in [0, end) that is an event line of its own, as { event, start }.
-const lastTurnEvent = (fd, end, marks = MARKS) => lastEvent(fd, Math.max(0, end - SCAN_BYTES), end, marks, (event, start) =>
-  (TURN_EVENTS.has(event.payload.type) && marks.some((one) => one.includes(event.payload.type)) ? { event, start } : undefined))
 
 // What a token_count event says of the plan: { at, windows: [{ minutes, percent, resetsAt }] }, null
 // when it says nothing usable (some have no window at all, or count another limit than the plan's).
@@ -158,6 +163,28 @@ function lineAt(fd, start, end) {
   }
 }
 
+// The questions of one message, each with what an answer to it has to name (codexReply).
+const questionsOf = (item) => (item?.type === 'AgentMessage' && typeof item.id === 'string' && Array.isArray(item.questions) ? item.questions : []).flatMap((q, index) => {
+  if (typeof q?.title !== 'string' || !q.title.trim()) return []
+  return [{ item: item.id, index, title: q.title, options: Array.isArray(q.options) ? q.options.filter((o) => typeof o === 'string' && o.trim()) : [] }]
+})
+// The message the app itself sends for answers picked there (read in the app 26.1215 and in 12 records):
+// it takes a question for answered once a message of this form names it. answers: one text for each.
+export const codexReply = (questions, answers) => `<send_user_message_question_reply>\n${JSON.stringify(questions.map((q, i) => ({
+  questionItemId: JSON.stringify(['request_user_input_async', q.item, q.index]), question: q.title, answer: answers[i],
+})))}\n</send_user_message_question_reply>`
+// What was asked, for people: of a message of that form the answers alone.
+const REPLY = /^<send_user_message_question_reply>\n(.*)\n<\/send_user_message_question_reply>\s*$/s
+function plainAsk(text) {
+  const reply = REPLY.exec(text)?.[1]
+  if (!reply) return text
+  try {
+    return [JSON.parse(reply)].flat().map((one) => one?.answer).filter((a) => typeof a === 'string' && a.trim()).join(', ') || text
+  } catch {
+    return text
+  }
+}
+
 const textOf = (content) => (Array.isArray(content) ? content.filter((part) => part?.type === 'text' && typeof part.text === 'string').map((part) => part.text).join('\n') : '')
 
 // What one event changes in a conversation's turn.
@@ -166,6 +193,7 @@ function applyEvent(c, { at, payload }) {
   if (payload.type === 'task_started') {
     c.turn = { id: turn, state: 'working', at: at ?? c.seen, answer: '', error: null }
     c.prompt = ''
+    c.asks = []
   } else if (payload.type === 'task_complete') {
     const error = payload.error && typeof payload.error === 'object' ? payload.error : null
     c.turn = {
@@ -173,14 +201,22 @@ function applyEvent(c, { at, payload }) {
       error: error && { kind: typeof error.codex_error_info === 'string' ? error.codex_error_info : '', message: typeof error.message === 'string' ? error.message : '' },
     }
   } else if (payload.type === 'turn_aborted') c.turn = { id: turn, state: 'stopped', at: at ?? c.seen, answer: '', error: null }
-  else if (payload.type === 'item_completed' && payload.item?.type === 'UserMessage') c.prompt = textOf(payload.item.content) || c.prompt
-  else if (payload.type === 'user_message' && typeof payload.message === 'string') c.prompt = payload.message || c.prompt
+  else if (payload.type === 'item_completed' && payload.item?.type === 'UserMessage') said(c, textOf(payload.item.content))
+  else if (payload.type === 'user_message') said(c, typeof payload.message === 'string' ? payload.message : '')
+  else if (payload.type === 'item_completed') c.asks = [...(c.asks ?? []), ...questionsOf(payload.item)]
+}
+// Whatever the user says next closes the questions before it: it may be the answer in words of their own.
+function said(c, text) {
+  c.prompt = plainAsk(text) || c.prompt
+  c.asks = []
 }
 
 // createCodexReader({ home }).poll() -> the listed conversations, each as it is now:
-//   { id, cwd, title, turn, state: 'working' | 'done' | 'failed' | 'stopped', at, startedAt, still, prompt, answer, error }
+//   { id, cwd, title, turn, state: 'working' | 'done' | 'failed' | 'stopped', at, startedAt, still, prompt, answer, error, asks }
 // `turn` is null when the record's last turn event was not found (then: working while it grows).
-// .usage() -> how much of the plan is used, { fiveHour, weekly, at } as Claude's (bridge/state.mjs).
+// asks: the questions of that turn nobody has answered, [{ item, index, title, options }].
+// .usage() -> how much of the plan is used, { fiveHour, weekly, month, at }: as Claude's
+// (bridge/state.mjs), and the 30 days some plans count.
 // steady: a clock nobody sets, in ms.
 export function createCodexReader({ home = codexHome(), now = () => Date.now(), steady = () => performance.now(), usageEveryMs = USAGE_MS } = {}) {
   const root = join(home, 'sessions')
@@ -235,27 +271,35 @@ export function createCodexReader({ home = codexHome(), now = () => Date.now(), 
       const id = RECORD.exec(path.slice(path.search(/[^\\/]+$/)))[1]
       const mine = owner(path, id)
       if (mine === undefined) continue
-      known.set(path, mine && { id, path, cwd: mine.cwd, offset: -1, size: -1, seen: null, turn: null, prompt: '', unknown: false })
+      known.set(path, mine && { id, path, cwd: mine.cwd, offset: -1, size: -1, seen: null, turn: null, prompt: '', asks: [], unknown: false })
     }
   }
 
   // From the end: where the lines end, when the last one was written, and the last turn event.
   function fromEnd(c, fd, size) {
-    Object.assign(c, { turn: null, prompt: '', seen: null, unknown: false })
+    Object.assign(c, { turn: null, prompt: '', asks: [], seen: null, unknown: false })
     const end = lineStart(fd, size)
     c.offset = end ?? size
     if (!end) return
     const last = lineStart(fd, end - 1)
     c.seen = last === null ? now() : stampOf(slice(fd, last, Math.min(end, last + HEAD_BYTES)))
     if (c.seen !== null && now() - c.seen > KEEP_MS) return // read when it grows again
-    const found = lastTurnEvent(fd, end)
+    // On the way back, the questions nobody has answered: whatever the user said closes those before it.
+    const asks = []
+    let closed = false
+    const note = ({ payload }) => {
+      if (payload.type === 'user_message' || payload.item?.type === 'UserMessage') closed = true
+      else if (payload.type === 'item_completed' && !closed) asks.unshift(...questionsOf(payload.item))
+    }
+    const found = lastEvent(fd, Math.max(0, end - SCAN_BYTES), end, [...MARKS, SPOKEN, ...ASKED], (event, start) => (TURN_EVENTS.has(event.payload.type) ? { event, start } : note(event)))
     c.unknown = !found && end > SCAN_BYTES // a turn so long that its start is out of reach
     if (!found) return
     applyEvent(c, found.event)
     // What was asked stands shortly after the turn's start, which can be far back for an ended one.
     const working = c.turn.state === 'working'
-    const began = working ? found : lastTurnEvent(fd, found.start, [STARTED])
-    if (began) c.prompt = askedIn(fd, began.start, working ? end : found.start)
+    const began = working ? found.start : lastEvent(fd, Math.max(0, found.start - SCAN_BYTES), found.start, [STARTED, SPOKEN, ...ASKED], (event, start) => (event.payload.type === 'task_started' ? start : note(event)))
+    c.asks = asks
+    if (began !== null) c.prompt = askedIn(fd, began, working ? end : found.start)
   }
   // The last thing asked in [start, end), as grow() has it (of a very long turn: near its start).
   function askedIn(fd, start, end) {
@@ -282,7 +326,7 @@ export function createCodexReader({ home = codexHome(), now = () => Date.now(), 
       const nl = buffer.indexOf(NEWLINE, a)
       if (nl === -1) break
       const head = buffer.subarray(a, Math.min(nl, a + HEAD_BYTES))
-      const wanted = MARKS.some((mark) => head.includes(mark)) || ASKED.some((mark) => head.includes(mark))
+      const wanted = MARKS.some((mark) => head.includes(mark)) || ASKED.some((mark) => head.includes(mark)) || (head.includes(SPOKEN) && buffer.subarray(a, nl).includes(QUESTIONS))
       const event = !wanted ? null : nl - a <= PARSE_BYTES ? parse(buffer.subarray(a, nl)) : parseHead(head)
       if (event) applyEvent(c, event)
       seen = stampOf(head) ?? seen
@@ -336,7 +380,7 @@ export function createCodexReader({ home = codexHome(), now = () => Date.now(), 
     return {
       id: c.id, cwd: c.cwd, title: names.byId.get(c.id) ?? '', turn: turn?.id ?? null, state: turn?.state ?? 'working',
       at: turn && turn.state !== 'working' ? turn.at : c.seen, startedAt: turn?.state === 'working' ? turn.at : null, still,
-      prompt: c.prompt, answer: turn?.answer ?? '', error: turn?.error ?? null,
+      prompt: c.prompt, answer: turn?.answer ?? '', error: turn?.error ?? null, asks: c.asks,
     }
   }
   // One that was opened and never asked anything has no turn: not listed. An ended turn counts from
@@ -383,7 +427,7 @@ export function createCodexReader({ home = codexHome(), now = () => Date.now(), 
     for (const path of paths) {
       try {
         const { size, mtimeMs } = statSync(path)
-        if (searched.get(path)?.size !== size && now() - mtimeMs < USAGE_WINDOWS.weekly * 60_000) grown.push({ path, size, mtimeMs })
+        if (searched.get(path)?.size !== size && now() - mtimeMs < USAGE_WINDOWS.month * 60_000) grown.push({ path, size, mtimeMs })
       } catch {} // gone
     }
     const from = bytesRead
@@ -418,8 +462,8 @@ export function createCodexReader({ home = codexHome(), now = () => Date.now(), 
       const w = plan?.windows.find((one) => Math.abs(one.minutes - minutes) <= minutes / 20 && one.resetsAt > now())
       return w ? { percent: w.percent, resetsAt: w.resetsAt } : null
     }
-    const [fiveHour, weekly] = [windowOf(USAGE_WINDOWS.fiveHour), windowOf(USAGE_WINDOWS.weekly)]
-    return { fiveHour, weekly, at: fiveHour || weekly ? plan.at : null }
+    const [fiveHour, weekly, month] = [windowOf(USAGE_WINDOWS.fiveHour), windowOf(USAGE_WINDOWS.weekly), windowOf(USAGE_WINDOWS.month)]
+    return { fiveHour, weekly, month, at: fiveHour || weekly || month ? plan.at : null }
   }
 
   // One conversation as it is right now, for a phrase about to be sent to it; null when not listed.

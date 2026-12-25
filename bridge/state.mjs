@@ -642,6 +642,18 @@ export const FAILURE = {
 
 // A failed turn of a Codex conversation (bridge/codex.mjs): its kinds, where they mean the same.
 const CODEX_FAILURE = { usage_limit_exceeded: FAILURE.rate_limit, unauthorized: FAILURE.authentication_failed }
+// The questions of a Codex conversation (codex.mjs, view.asks) as they are shown: in the form of Claude
+// Code's own questions, without markdown and credentials.
+const MAX_ASKED = 200
+const askedText = (text) => clip(redact(plainText(text.slice(0, MAX_ASKED * 10))), MAX_ASKED)
+export const shownAsks = (asks) => asks.map((q) => ({ question: askedText(q.title), header: '', options: q.options.map((o) => ({ label: askedText(o), description: '' })) }))
+// Under the answer of their turn: the conversation shows them apart from it.
+function withAsks(answer, asks) {
+  const under = shownAsks(asks).filter((q) => q.question && !answer.includes(q.question))
+    .map((q) => [q.question, ...q.options.map((o, i) => `${i + 1}. ${o.label}`)].join('\n')).join('\n\n')
+  if (!under) return clip(answer, MAX_ANSWER)
+  return [clip(answer, Math.max(MAX_ANSWER / 2, MAX_ANSWER - under.length - 2)), clip(under, MAX_ANSWER / 2)].filter(Boolean).join('\n\n')
+}
 // A turn that began, never ended and has written nothing for an hour (codex.mjs, STILL_MS).
 export const STILL = '한 시간 넘게 기록이 없습니다'
 
@@ -851,7 +863,8 @@ export function createStore({ now = () => Date.now() } = {}) {
   // How many of its own tasks a session whose turn has ended still waits for.
   const behind = (s) => (asking(s) ? 0 : running(s))
   const shownState = (s) => asking(s)?.state ?? (behind(s) ? 'working' : s.state)
-  const doing = (s) => (behind(s) ? behindLine(behind(s)) : !s.over && ACTIVE.has(shownState(s)) ? readableStep(stepText(s)) : '')
+  // (Of a Codex conversation: the question it left while it works on; it has no task list.)
+  const doing = (s) => (s.app === 'codex' ? s.asked ?? '' : behind(s) ? behindLine(behind(s)) : !s.over && ACTIVE.has(shownState(s)) ? readableStep(stepText(s)) : '')
   // A request that named no helper was answered. When the turn had ended (a helper asked), it is still over.
   const goOn = (s) => set(s, s.over ? 'done' : 'working')
 
@@ -1173,7 +1186,7 @@ export function createStore({ now = () => Date.now() } = {}) {
       if (before && before.app !== 'codex') continue
       const s = upsert(v.id, v.cwd)
       s.app = 'codex'
-      const shown = () => JSON.stringify([s.title, s.project, s.state, s.unread, s.notice, s.prompt, s.answer, s.error, s.turn])
+      const shown = () => JSON.stringify([s.title, s.project, s.state, s.unread, s.notice, s.prompt, s.answer, s.error, s.turn, s.asked])
       const was = before ? shown() : ''
       const ended = v.state !== 'working'
       const state = v.state === 'working' ? (v.still ? 'idle' : 'working') : v.state === 'stopped' ? 'idle' : 'done'
@@ -1183,11 +1196,12 @@ export function createStore({ now = () => Date.now() } = {}) {
       else if (!s.title) s.title = s.prompt
       // (An answer is cleaned once: megabytes of it take a fifth of a second.)
       if (ended && (!before || s.turn !== v.turn || s.answerAt !== v.at)) {
-        s.answer = clip(redact(plainText(v.answer.slice(0, MAX_ANSWER * 10))), MAX_ANSWER)
+        s.answer = withAsks(redact(plainText(v.answer.slice(0, MAX_ANSWER * 10))), v.asks ?? [])
         s.answerAt = v.at
       }
       s.error = v.state === 'failed' ? CODEX_FAILURE[v.error?.kind] ?? (clip(redact(firstLine(v.error?.message)), 200) || '알 수 없는 오류') : ''
       s.notice = v.still ? STILL : ''
+      s.asked = state === 'working' && v.asks?.length ? clip(askedText(v.asks.at(-1).title), MAX_STEP) : '' // it goes on working meanwhile
       s.unread = news || (state === 'done' && s.unread)
       if (s.state !== state || s.turn !== v.turn || !before) s.since = v.startedAt ?? v.at
       Object.assign(s, { state, turn: v.turn, at: v.at })
@@ -1282,7 +1296,7 @@ export function createStore({ now = () => Date.now() } = {}) {
   function session(id) {
     const s = sessions.get(id)
     if (!s) return null
-    const { transcript, steps: _steps, current, tasks, task, fresh, taskFresh, since, eventAt, startAt, promptAt, answerFrom, planAt, taskAt, turn, over, behind: _behind, asks, ...shown } = s
+    const { transcript, steps: _steps, current, tasks, task, fresh, taskFresh, since, eventAt, startAt, promptAt, answerFrom, planAt, taskAt, turn, asked, over, behind: _behind, asks, ...shown } = s
     if (!behind(s)) return { ...shown, state: shownState(s), notice: asking(s)?.notice ?? s.notice, doing: doing(s) }
     // Its last answer can be read meanwhile. Plugins up to 1.2 show of a working session only its request
     // and its last tool call: they get the answer in the place of that call.
@@ -1306,7 +1320,7 @@ export function createStore({ now = () => Date.now() } = {}) {
     // What runs behind the turns stands apart: an older PC program put back would send fields of a session
     // it does not know on to the phone, and it writes this file without them.
     const behindTurns = []
-    const list = [...sessions.values()].map(({ over, behind: tasks, asks, ...s }) => {
+    const list = [...sessions.values()].map(({ over, behind: tasks, asks, asked, ...s }) => {
       if (over || asks?.length || tasks?.length) behindTurns.push({ id: s.id, over: Boolean(over), behind: tasks ?? [], asks: asks ?? [] })
       return s
     })

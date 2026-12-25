@@ -12,6 +12,7 @@ export const WRAP_UP = 'mcp__ccd_turn__wrap_up'
 export const QUICK_REPLIES = lines('ko').quick
 export const quickReplies = (lang) => lines(lang).quick
 export const MAX_OPTIONS = 6
+export const MAX_CHOICES = 9 // of a Codex question: a choice list on the glasses stays within 20 rows (screens.ts)
 const MAX_QUESTION = 200 // characters shown on the glasses
 const MAX_CONTEXT = 600 // characters of the answer shown before a plain-text question
 
@@ -644,6 +645,18 @@ function answerEnd(stopInput) {
     start += texts[p].length + 2
   }
   return [shown, texts.at(-1) ?? '', ...hidden].filter(Boolean).join('\n\n')
+}
+
+// The same rule for the questions with choices a Codex turn left (server.mjs): each with its choices, and
+// the end of the answer the turn closed with, as the glasses show the question alone. (Codex's message
+// of a question holds nothing but the question and its choices: 23 of 23, 2026-12-25.)
+export function choicesPhoneOnlyReason(questions, answer) {
+  const end = answerEnd({ last_assistant_message: String(answer ?? '').slice(-60_000) })
+  for (const { title, options } of questions) {
+    const reason = askPhoneOnlyReason(title, [...options, ...answered(title, options), end])
+    if (reason) return reason
+  }
+  return null
 }
 
 // null when a phrase may be sent to the turn that just stopped, else the reason. A phrase is a
