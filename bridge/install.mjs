@@ -23,8 +23,9 @@
 //   uninstall --answer     back up, then remove only those (the rest stays)
 //   emit <file> --answer   trial settings file with those hooks too
 // One is a background Stop hook (`asyncRewake`): the turn ends as always, and only a pick on
-// the glasses makes it wake the session with that answer (bridge/stop-hook.mjs). The next is
-// a SessionStart hook that prints a fixed note telling the session what such an answer is
+// the glasses makes it wake the session with that answer (bridge/stop-hook.mjs). The same hook
+// is in SessionStart for a session Claude Code opens again ('resume'): the one of its last turn's
+// end went with the process that ran it. The next is a SessionStart hook that prints a fixed note telling the session what such an answer is
 // (bridge/session-rule.mjs). The last is the guard, in PreToolUse and UserPromptSubmit: from an
 // answer or a phrase from the glasses until the user types in that session, it denies the tool
 // calls the glasses could not approve as a command (bridge/guard-hook.mjs). Where every Claude
@@ -412,6 +413,9 @@ export function approvalMatcher(settings, port = 4177) {
   return typeof group?.matcher === 'string' && group.matcher !== '' ? group.matcher : '*'
 }
 const answerGroup = (port, state) => ({ hooks: [answerEntry(port, { state })] })
+// (matcher: only a session opened again, not a new one nor a compaction in the middle of a turn.)
+const REOPENED = 'resume'
+const reopenGroup = (port, state) => ({ matcher: REOPENED, hooks: [answerEntry(port, { state })] })
 const ruleGroup = (state) => ({ hooks: [ruleEntry({ state })] })
 const guardGroup = (event, matcher, port, state) => ({ ...(matcher ? { matcher } : {}), hooks: [guardEntry(port, { state, event })] })
 
@@ -475,6 +479,7 @@ export function withAnswerHooks(settings, { port = 4177, state = null, skill = f
   next.hooks ??= {}
   putGroup((next.hooks.Stop ??= []), stopWaitUrl(port), answerGroup(port, state))
   putGroup((next.hooks.SessionStart ??= []), RULE_MARK, ruleGroup(state))
+  putGroup(next.hooks.SessionStart, stopWaitUrl(port), reopenGroup(port, state))
   for (const [event, matcher] of GUARD_EVENTS) putGroup((next.hooks[event] ??= []), guardUrl(port), guardGroup(event, matcher, port, state))
   if (skill) putGroup((next.hooks[SKILL_EVENT] ??= []), guardUrl(port), guardGroup(SKILL_EVENT, null, port, state))
   else sweep(next, [guardUrl(port)], [SKILL_EVENT])
@@ -574,8 +579,9 @@ export function installed(settings, port = 4177) {
   const approval = has('PermissionRequest', permissionUrl(port))
   const answer = has('Stop', stopWaitUrl(port))
   const rule = has('SessionStart', RULE_MARK)
+  const reopen = has('SessionStart', stopWaitUrl(port)) // (installs up to 1.4.0 have none)
   const guard = hasGuard(settings, port) && guardMatchers(settings, port)
-  return { hooks, of: EVENTS.length, statusLine: isOurStatusLine(settings?.statusLine?.command), approval, answer, rule, guard }
+  return { hooks, of: EVENTS.length, statusLine: isOurStatusLine(settings?.statusLine?.command), approval, answer, reopen, rule, guard }
 }
 
 // The guard counts as there in a group of its own with this build's matcher. One an earlier build
@@ -981,7 +987,7 @@ export async function run(argv, print = (line = '') => console.log(line), { home
     out(`hooks      ${now.hooks}/${now.of} Session Pager hooks present`)
     out(`statusLine ${now.statusLine ? 'wrapped by Session Pager' : `original: ${settings.statusLine?.command ?? '(none)'}`}`)
     out(`approval   PermissionRequest hook ${now.approval ? 'present (glasses approval)' : 'not installed'}`)
-    out(`answer     background Stop hook ${now.answer ? 'present' : 'not installed'}, SessionStart note ${now.rule ? 'present' : 'not installed'}, guard ${now.guard ? 'present' : guardOutdated(settings, port) ? 'from an earlier build (install again)' : 'not installed'} (turn-end answers)`)
+    out(`answer     background Stop hook ${!now.answer ? 'not installed' : now.reopen ? 'present, for reopened sessions too' : 'present, not for reopened sessions (install again)'}, SessionStart note ${now.rule ? 'present' : 'not installed'}, guard ${now.guard ? 'present' : guardOutdated(settings, port) ? 'from an earlier build (install again)' : 'not installed'} (turn-end answers)`)
     const skillThere = skillGuardThere(settings, port)
     if (now.answer || skillThere) out(`skills     ${skillLine(skillThere, skillFit())}`)
     const bridge = await bridgeHere(port, stateDir)
@@ -1019,6 +1025,7 @@ export async function run(argv, print = (line = '') => console.log(line), { home
         out(`    args:    ${stop.args.join(' ')}`)
         out('    Claude Code does not wait for this hook: the turn ends as always. Only when you pick an')
         out('    answer on the glasses does it wake that session with the answer as one line of text.')
+        out(`  hooks.SessionStart (matcher ${REOPENED}): the same hook, for a session Claude Code opens again${there('SessionStart', stopWaitUrl(port), reopenGroup(port, state))}`)
         out(`  hooks.SessionStart: prints a fixed note, up to ${rule.timeout} s${there('SessionStart', RULE_MARK, ruleGroup(state))}`)
         out(`    command: ${rule.command}`)
         out(`    args:    ${rule.args.join(' ')}`)
@@ -1159,7 +1166,7 @@ export async function run(argv, print = (line = '') => console.log(line), { home
     out(`backup   ${saved}`)
     out(`installed ${installed(next, port).hooks}/${EVENTS.length} hooks${clash ? '' : ' and the status-line wrapper'} in ${file}`)
     if (approval) out('installed the PermissionRequest hook (glasses approval)')
-    if (answer) out('installed the background Stop hook, the SessionStart note and the guard (turn-end answers)')
+    if (answer) out('installed the background Stop hook (for reopened sessions too), the SessionStart note and the guard (turn-end answers)')
     if (skillNote) out(skillNote)
     const only = [approval ? '--approval' : '', answer ? '--answer' : ''].filter(Boolean).join(' ')
     out(`undo:    the same command with "uninstall"${only ? ` ${only}   (only what this step added)` : ''}`)

@@ -1014,7 +1014,14 @@ export function createStore({ now = () => Date.now() } = {}) {
         if (input.session_title) rename(s, input.session_title)
         // (A compaction ends none of its helpers and none of its own work.)
         if (input.source === 'compact' && running(s)) break
-        if (s.state !== 'working') set(s, 'idle')
+        // Opened again (Claude Code reopens the sessions it had when it starts again, after an update
+        // say): a finished one is still finished, with its answer, read or not, from when it finished
+        // (owner 2026-12-26: "쉬는중이아니라 대기중인데 다 쉬는중으로나온다"). What it was doing went
+        // with the process that did it. (Anything newer than this start would have made it late.)
+        if (input.source === 'resume') {
+          s.openedAt = now()
+          if (s.state !== 'done') set(s, 'idle')
+        } else if (s.state !== 'working' && !(input.source === 'compact' && s.state === 'done')) set(s, 'idle')
         if (input.source !== 'compact') Object.assign(s, { behind: [], asks: [] })
         if (!asking(s)) s.over = false
         break
@@ -1137,6 +1144,18 @@ export function createStore({ now = () => Date.now() } = {}) {
       default:
         return false
     }
+    return bump()
+  }
+
+  // A session opened again of which the end is not known here (it left the list after STALE_MS, it was
+  // closed, or its turn ended while no bridge ran): finished, with the answer its transcript ends with
+  // (bridge/history.mjs, endBefore). Read: nobody can tell, and it is no news. Not when anything came
+  // of it since it was opened.
+  function finished(id, { answer, at }) {
+    const s = sessions.get(id)
+    if (!s || s.app === 'codex' || s.state !== 'idle' || typeof s.openedAt !== 'number') return false
+    if (typeof s.eventAt === 'number' && typeof s.startAt === 'number' && s.eventAt > s.startAt) return false
+    Object.assign(s, { answer: clip(redact(plainText(answer)), MAX_ANSWER), answerAt: at, unread: false, error: '', notice: '', state: 'done', at, since: at })
     return bump()
   }
 
@@ -1263,11 +1282,15 @@ export function createStore({ now = () => Date.now() } = {}) {
     return changed ? bump() : false
   }
 
+  // The last sign of a session: what it did, or that it was opened again (`at` stays when it finished).
+  const lastSeen = (s) => Math.max(s.at ?? 0, s.openedAt ?? 0)
+  const seenAt = (id) => (sessions.has(id) ? lastSeen(sessions.get(id)) : 0)
+
   let looked = now() // (load() tells of what ended before)
   function prune() {
     let changed = false
     for (const [id, s] of sessions) {
-      if (s.app !== 'codex' && now() - s.at > STALE_MS) changed = sessions.delete(id) || changed
+      if (s.app !== 'codex' && now() - lastSeen(s) > STALE_MS) changed = sessions.delete(id) || changed
     }
     // Work that no longer counts since the last look: no event says so, and the glasses have to be told.
     const before = looked
@@ -1296,7 +1319,7 @@ export function createStore({ now = () => Date.now() } = {}) {
   function session(id) {
     const s = sessions.get(id)
     if (!s) return null
-    const { transcript, steps: _steps, current, tasks, task, fresh, taskFresh, since, eventAt, startAt, promptAt, answerFrom, planAt, taskAt, turn, asked, over, behind: _behind, asks, ...shown } = s
+    const { transcript, steps: _steps, current, tasks, task, fresh, taskFresh, since, eventAt, startAt, promptAt, answerFrom, planAt, taskAt, turn, asked, over, behind: _behind, asks, openedAt, ...shown } = s
     if (!behind(s)) return { ...shown, state: shownState(s), notice: asking(s)?.notice ?? s.notice, doing: doing(s) }
     // Its last answer can be read meanwhile. Plugins up to 1.2 show of a working session only its request
     // and its last tool call: they get the answer in the place of that call.
@@ -1320,17 +1343,21 @@ export function createStore({ now = () => Date.now() } = {}) {
     // What runs behind the turns stands apart: an older PC program put back would send fields of a session
     // it does not know on to the phone, and it writes this file without them.
     const behindTurns = []
-    const list = [...sessions.values()].map(({ over, behind: tasks, asks, asked, ...s }) => {
+    const opened = {} // (apart for the same reason)
+    const list = [...sessions.values()].map(({ over, behind: tasks, asks, asked, openedAt, ...s }) => {
       if (over || asks?.length || tasks?.length) behindTurns.push({ id: s.id, over: Boolean(over), behind: tasks ?? [], asks: asks ?? [] })
+      if (typeof openedAt === 'number') opened[s.id] = openedAt
       return s
     })
-    return { savedAt: now(), sessions: list, usage, behindTurns }
+    return { savedAt: now(), sessions: list, usage, behindTurns, opened }
   }
   function load(data) {
     if (!data || !Array.isArray(data.sessions)) return
     for (const saved of data.sessions) {
-      if (!saved?.id || now() - (saved.at ?? 0) > STALE_MS) continue
-      const { over: _over, behind: _behind, asks: _asks, ...s } = saved // (these come from behindTurns, read with care)
+      const openedAt = Number.isFinite(data.opened?.[saved?.id]) ? Math.min(data.opened[saved.id], now()) : undefined
+      if (!saved?.id || now() - lastSeen({ at: saved.at, openedAt }) > STALE_MS) continue
+      const { over: _over, behind: _behind, asks: _asks, openedAt: _openedAt, ...s } = saved // (these come from behindTurns and opened, read with care)
+      if (openedAt !== undefined) s.openedAt = openedAt
       // Saved by an older bridge: no task list yet.
       sessions.set(s.id, { steps: [], current: -1, tasks: {}, task: '', fresh: false, taskFresh: false, since: s.at ?? now(), ...s })
     }
@@ -1343,5 +1370,5 @@ export function createStore({ now = () => Date.now() } = {}) {
     bump()
   }
 
-  return { applyHook, applyStatus, applyUsage, applyTitle, applyCodex, codexTurn, named, resume, wake, helperAnswered, helperAsks, touch: bump, markSeen, markAllSeen, prune, snapshot, session, transcript, promptStart, save, load, version: () => version }
+  return { applyHook, finished, seenAt, applyStatus, applyUsage, applyTitle, applyCodex, codexTurn, named, resume, wake, helperAnswered, helperAsks, touch: bump, markSeen, markAllSeen, prune, snapshot, session, transcript, promptStart, save, load, version: () => version }
 }

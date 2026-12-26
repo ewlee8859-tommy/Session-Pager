@@ -61,7 +61,7 @@ import { AGAIN_HEADER, AT_HEADER, LOCAL_HEADER, LOCAL_TOKEN_FILE, NONCE_HEADER, 
 import { createDevices } from './devices.mjs'
 import { markName, typedPrompt, writeMark } from './guard-hook.mjs'
 import { AUTH_HEADER, AUTH_VERSION, createChallenges, devSeed, parseAuth, phoneKeyPair, publicKey, verifySignature } from './phone-auth.mjs'
-import { readHistory, readTurnEnd } from './history.mjs'
+import { readEndBefore, readHistory, readTurnEnd } from './history.mjs'
 import { glassesLine, isLang, localizeItems, localizeSession, localizeSnapshot } from './i18n.mjs'
 import { createRemoteIds } from './remote-ids.mjs'
 import { phoneOnlyReason } from './rules.mjs'
@@ -348,8 +348,8 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   // A session whose closing question waits for the glasses sorts right after the ones that wait
   // for a tool approval, whatever its own state says (it reads as finished on the PC).
   // A finished or idle session already read leaves the list after the time set on the phone
-  // (settings.doneHideHours); it comes back with its next event.
-  const hidden = (s, nowMs, hideMs) => (s.state === 'done' || s.state === 'idle') && !s.unread && nowMs - s.at > hideMs
+  // (settings.doneHideHours); it comes back with its next event, or when it is opened again.
+  const hidden = (s, nowMs, hideMs) => (s.state === 'done' || s.state === 'idle') && !s.unread && nowMs - Math.max(s.at, store.seenAt(s.id)) > hideMs
   // The stored phrases that can be sent. A phrase stored before the word list grew (review 14) is
   // refused when sent: it is not offered on the glasses, and no turn waits for it. It stays stored
   // (the settings page names it) rather than the settings going for one phrase.
@@ -775,19 +775,32 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   // while one held wrongly could wake a session that has gone on.
   // { why }: why it is not held again, null when it is. wrapUp: the turn's "next step" question
   // from the transcript (its event went to the old program).
-  async function heldAgain(id, input, turn) {
+  // reopened: the hook of a session opened again (below) asks again: the same, but its hold time and
+  // its transcript are looked at there, as at its first ask.
+  async function heldAgain(id, input, turn, reopened) {
     if (turn.at === null) return { why: 'no time' }
-    if (approvals.holdEnds(turn.at) <= Date.now()) return { why: 'its hold time is over' }
+    if (!reopened && approvals.holdEnds(turn.at) <= Date.now()) return { why: 'its hold time is over' }
     const prompt = store.promptStart(id)
     if (prompt === null) return { why: 'session not listed' }
     if (prompt >= turn.at || movedSince(id, turn)) return { why: 'moved on' }
     if (remoteRecords.running(id) === false) return { why: 'session not running' }
+    if (reopened) return { why: null }
     const end = await readTurnEnd(input.transcript_path, turn.at, titleRoots)
     if (!end) return { why: 'turn end not in the transcript' }
     if (end.moved) return { why: 'moved on, by the transcript' }
     if (movedSince(id, turn)) return { why: 'moved on' } // while the transcript was read
     return { why: null, wrapUp: end.wrapUp ? { ...wrapUpAsk(end.wrapUp), hookAt: null } : null }
   }
+
+  // A session opened again (a SessionStart hook with the source 'resume', started at `at`): how it had
+  // ended (bridge/history.mjs, endBefore; null when its transcript cannot be read). One whose last turn
+  // ended by itself, and of which nothing is known here, is listed as finished with that answer.
+  async function endedBefore(input, at) {
+    const end = await readEndBefore(input.transcript_path, at, titleRoots)
+    if (end && !end.moved && end.answer !== null && store.finished(input.session_id, { answer: end.answer, at: end.at })) changed()
+    return end
+  }
+  const isReopened = (input) => input?.hook_event_name === 'SessionStart' && input.source === 'resume'
 
   // On by default once the permission hook is installed; the glasses menu turns it off.
   const modeFile = join(dir, 'approval.json')
@@ -1082,9 +1095,10 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         }
         const at = path === '/hook' ? hookAt(req) : null
         const updated = path === '/hook' ? store.applyHook(input, at, { holds: (helper) => approvals.holds(input.session_id, helper) }) : store.applyStatus(input)
-        log(`${path === '/hook' ? input.hook_event_name : 'status'} ${String(input.session_id ?? '').slice(0, 8)} ${raw.length}B${path === '/status' ? (input.rate_limits ? ' limits' : ' no-limits') : ''}${input.hook_event_name === 'Stop' && Array.isArray(input.background_tasks) ? ` behind=${input.background_tasks.length}${behindKinds(input.background_tasks)}` : ''}${updated ? ' *' : ''}`)
+        log(`${path === '/hook' ? input.hook_event_name : 'status'} ${String(input.session_id ?? '').slice(0, 8)} ${raw.length}B${path === '/status' ? (input.rate_limits ? ' limits' : ' no-limits') : ''}${input.hook_event_name === 'Stop' && Array.isArray(input.background_tasks) ? ` behind=${input.background_tasks.length}${behindKinds(input.background_tasks)}` : ''}${input.hook_event_name === 'SessionStart' && /^[a-z]{1,16}$/.test(input.source) ? ` ${input.source}` : ''}${updated ? ' *' : ''}`)
         if (updated) changed()
         if (path === '/hook') {
+          if (updated && isReopened(input)) void endedBefore(input, at ?? Date.now())
           noteWrapUp(input, at, hookTimeBad(req))
           approvals.sessionEvent(input, at, (helper) => store.helperAsks(input.session_id, helper)) // the session moved on: its pending requests are over
           notePhone(input, at)
@@ -1151,6 +1165,12 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
       // so the question is kept even while the glasses are away. 200 { again: true }: this program
       // is stopping (a restart, an update): the hook asks the next one, which holds the turn again
       // only if the session has not gone on (heldAgain).
+      // The same hook also starts when Claude Code opens a session again (SessionStart, source
+      // 'resume'; bridge/install.mjs): the hook of its last turn's end went with the process that ran
+      // it, so without this nothing could wake the session until someone typed in it (owner
+      // 2026-12-26, after the desktop app had started again: "쉬는중인 세션을 다시 안경에서
+      // 살릴수없네?"). It takes a phrase, whether its last turn ended or was cut off, and the question
+      // its last turn ended with.
       if (req.method === 'POST' && path === '/stop-wait') {
         if (!localOnly(req)) return send(res, 403, { error: 'local JSON only' })
         if (!tokenWritten) {
@@ -1167,7 +1187,8 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           res.writeHead(204)
           res.end()
         }
-        if (input?.hook_event_name !== 'Stop' || typeof input.session_id !== 'string') return none()
+        const reopened = isReopened(input)
+        if ((input?.hook_event_name !== 'Stop' && !reopened) || typeof input.session_id !== 'string') return none()
         const id = input.session_id
         const short = id.slice(0, 8)
         // An answer goes on only with its mark for the guard (below), which the session id names.
@@ -1191,6 +1212,14 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         }
         const turn = again ? { at: againTime, seq: moveSeq, bad: false } : { at: hookAt(req), seq: moveSeq, bad: hookTimeBad(req) }
         const at = turn.at
+        if (reopened) {
+          if (at === null) {
+            log(`stop-wait ${short} opened again at no known time: nothing`)
+            return none()
+          }
+          // Its own event may come after this, or came while no bridge ran.
+          if (store.applyHook(input, at)) changed()
+        }
         // Two Stop hooks of one session close together: only the newest turn may ask.
         const newest = stopTurns.get(id)
         if (newest && at !== null && newest.at !== null && at < newest.at) {
@@ -1206,7 +1235,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         // "next step" question then comes from the transcript.
         let wrapUp = null
         if (again) {
-          const checked = await heldAgain(id, input, turn)
+          const checked = await heldAgain(id, input, turn, reopened)
           if (res.destroyed) return
           if (closing) return later()
           const why = checked.why ?? (ours() ? null : 'a newer turn ended')
@@ -1216,7 +1245,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
             log(`stop-wait ${short} not held again (${why})`)
             return none()
           }
-          wrapUp = checked.wrapUp
+          wrapUp = checked.wrapUp ?? null
         }
         // The order of this turn's end and the session's last move cannot be told: a time one of
         // their hooks gave could not be one (review 14). A queued next prompt may have come first,
@@ -1230,12 +1259,13 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         // the wrap_up does not make the order known again (review 16: the end was then held
         // without being named). A Stop hook that says no time is ordered as it arrives: after all
         // the old bridge got. One that asks again and passed heldAgain is known to come after all
-        // the session did before this bridge started.
+        // the session did before this bridge started; so is one opened again, by its transcript and its
+        // record here (below).
         let unknownOrder = false
         const unordered = () => {
           if (unknownOrder) return true
           const moved = movedOn.get(id)
-          unknownOrder = turn.bad || (turn.at !== null && turn.at < startedAt && !again) || (moved ? moved.bad === moved.seq : movesLost) || droppedSince(turn)
+          unknownOrder = turn.bad || (turn.at !== null && turn.at < startedAt && !again && !reopened) || (moved ? moved.bad === moved.seq : movesLost) || droppedSince(turn)
           return unknownOrder
         }
         // This turn has ended, whatever is decided below: the glasses bind 할 일 to this id. Not
@@ -1245,9 +1275,34 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           keepNewest(turnEnds, id, { id: endId, at })
           changed()
         }
-        if (!again) wrapUp = await takeWrapUp(id, turn, ours)
-        if (res.destroyed) return
-        const asked = turnEndQuestion(input, wrapUp, settings.get().lang)
+        // Held again, or opened again: its hold runs from when the turn ended, as before.
+        let since = again ? at : null
+        let asked = null
+        if (reopened) {
+          const end = await endedBefore(input, at)
+          if (res.destroyed) return
+          if (closing) return later()
+          // (From when the session last wrote something: the transcript's word, else Claude Code's.)
+          const quiet = input.seconds_since_last_response
+          since = Math.min(at, end?.at ?? (Number.isFinite(quiet) && quiet >= 0 ? at - quiet * 1000 : at))
+          const moved = end?.moved || movedSince(id, turn) || (store.promptStart(id) ?? -Infinity) >= at
+          const why = !ours() ? 'a newer turn ended' : moved ? 'the session moved on' : again && !end ? 'its end is not in the transcript' : approvals.holdEnds(since) <= Date.now() ? 'its hold time is over' : null
+          if (why) {
+            if (ours()) approvals.endAsks(id, 'new turn ended')
+            if (moved && turnEnds.get(id)?.id === endId) {
+              turnEnds.delete(id)
+              changed()
+            }
+            log(`stop-wait ${short} opened again: nothing (${why})`)
+            return none()
+          }
+          // Only a turn that ended by itself asks something; one cut off in its work takes a phrase.
+          if (end && end.answer !== null) asked = turnEndQuestion({ ...input, last_assistant_message: end.answer }, end.wrapUp ? { ...wrapUpAsk(end.wrapUp), hookAt: null } : null, settings.get().lang)
+        } else {
+          if (!again) wrapUp = await takeWrapUp(id, turn, ours)
+          if (res.destroyed) return
+          asked = turnEndQuestion(input, wrapUp, settings.get().lang)
+        }
         await refreshLogin()
         if (closing) return later()
         // While this hook waited: a newer turn's Stop hook took over, or the session went on (its
@@ -1297,12 +1352,10 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           log(`stop-wait ${short} ${off ? `left to the PC (${off})` : `no question, no phrase (${noPhrase})${leftToPc}`}`)
           return none()
         }
-        // Held again: its hold runs from when the turn ended, as before the restart.
-        const since = again ? at : null
         const { entry, wait } = question ? approvals.addAsk(input, question, { hookAt: at, noSay: unordered() ? '순서를 알 수 없는 턴 끝' : null, id: endId, since })
           : approvals.addOpen(input, { hookAt: at, id: endId, since })
         if (question) audit('requested', entry)
-        else log(`stop-wait ${short} open for a phrase${leftToPc}`)
+        else log(`stop-wait ${short} open for a phrase${reopened ? ' (opened again)' : ''}${leftToPc}`)
         // The hook went away first (its own timeout, or the session closed): nothing left to pick.
         res.on('close', () => {
           if (!res.writableEnded) approvals.release(entry.id, 'hook ended')

@@ -183,6 +183,7 @@ const WORDS = {
     on: '켜짐',
     off: '꺼짐',
     hookBroken: (path) => `훅이 가리키는 파일이 없습니다: ${path}  (session-pager setup을 다시 실행하세요)`,
+    reopenMissing: 'Claude 앱을 껐다 켜서 다시 열린 세션이 안경의 말을 기다리지 않습니다(session-pager setup을 다시 실행하세요)',
     guardMissing: '턴 끝 답 훅에 안전장치가 없거나 모든 도구를 보지 않는 이전 것이어서, 안경에서 받은 답 뒤에도 위험한 도구 호출이 다 막히지 않습니다(session-pager setup을 다시 실행하세요)',
     allGood: '고칠 곳이 없습니다.',
     toFix: '고칠 곳:',
@@ -387,6 +388,7 @@ const WORDS = {
     on: 'on',
     off: 'off',
     hookBroken: (path) => `A hook points to a file that is gone: ${path}  (run session-pager setup again)`,
+    reopenMissing: 'A session that Claude opens again after a restart does not wait for the glasses (run session-pager setup again)',
     guardMissing: 'The turn-end answer hooks have no guard, or one from an earlier build that does not look at every tool, so risky tool calls are not all held back after an answer from the glasses (run session-pager setup again)',
     allGood: 'Nothing to fix.',
     toFix: 'To fix:',
@@ -997,6 +999,7 @@ async function status(ctx) {
     const extra = [now.statusLine ? ctx.t.stStatusLine : '', now.approval ? ctx.t.stApproval : '', now.answer && now.rule && now.guard ? ctx.t.stAnswer : ''].filter(Boolean)
     ctx.out(ctx.t.stHooks(now.hooks, now.of, extra.length ? ` + ${extra.join(', ')}` : ''))
     if (now.answer && !now.guard) fix.push(ctx.t.guardMissing)
+    if (now.answer && !now.reopen) fix.push(ctx.t.reopenMissing)
     for (const path of brokenHookPaths(settings)) fix.push(ctx.t.hookBroken(path))
   }
 

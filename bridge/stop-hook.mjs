@@ -12,6 +12,8 @@
 // A bridge that goes away while it holds the turn (a restart, an update, a crash) is waited for and
 // asked again (waitForLine): the new one holds the turn again only if the session has not gone on
 // since (bridge/server.mjs, heldAgain).
+// The same hook runs when Claude Code opens a session again (SessionStart, matcher 'resume'): the one
+// of its last turn went with the process that ran it, and this one waits for the glasses in its place.
 import { pathToFileURL } from 'node:url'
 import { AGAIN_HEADER, AT_HEADER, TURN_END_HOOK_S, askBridge, bridgeUrl, hookStart, stateFromArgs } from './config.mjs'
 import { MAX_LINE } from './i18n.mjs'
