@@ -120,13 +120,14 @@ PC가 잠들면 Claude Code 세션도 멈추고, 폰과 안경은 PC에 닿지 �
 - **macOS.** 노트북은 시스템 설정 → 배터리 → 옵션에서 *디스플레이가 꺼져 있을 때 전원 어댑터 사용 시 컴퓨터를 자동으로 잠자지 않게 하기*를 켭니다. 데스크톱 Mac은 시스템 설정 → 에너지의 *디스플레이가 꺼져 있을 때 자동으로 잠자지 않게 하기*입니다. 이름은 macOS 버전에 따라 다를 수 있습니다. MacBook은 덮개를 열어 두세요.
 - **Linux.** 데스크톱 환경의 전원 설정에서 전원 연결 시 자동 절전을 끕니다.
 - PC가 다시 시작되면(업데이트 포함) 로그인할 때까지 PC 프로그램이 켜지지 않고, 하던 세션도 멈춥니다.
+- **PC를 다시 시작한 뒤.** 로그인하고, Claude 앱에서 쓰던 세션을 하나씩 다시 엽니다(터미널은 `claude --resume`). 그 전에는 세션이 안경 목록에 보여도 빠른 대화나 답을 받지 못합니다. 다시 열어도 안경에 빠른 대화가 나오지 않으면 PC에서 그 세션에 프롬프트를 하나 보내세요.
 
 ### 폰에서 세션에 직접 입력하기 (Claude Remote Control)
 
 안경에서는 저장해 둔 말만 보낼 수 있고, 안전장치가 막은 일은 그 세션에 직접 입력해야 풀립니다. PC 앞에 없어도 Claude Code의 Remote Control을 켜 두면 폰의 Claude 앱에서 PC의 세션에 입력할 수 있습니다. Session Pager의 기능이 아니며, 쓰지 않아도 Session Pager는 동작합니다.
 
 - **쓸 수 있는 경우.** claude.ai 요금제(Pro, Max 등)로 로그인한 Claude Code에서 씁니다. API 키로 로그인했으면 쓸 수 없습니다. Team과 Enterprise는 관리자가 먼저 켜야 합니다.
-- **데스크톱 앱(Windows 포함).** 세션 입력창에 `/remote-control`(줄여서 `/rc`)을 입력합니다. 새 세션을 모두 연결하려면 설정 → Code(또는 Claude Code)의 *Connect new sessions to Remote Control*을 켭니다.
+- **데스크톱 앱(Windows 포함).** 세션 입력창에 `/remote-control`(줄여서 `/rc`)을 입력합니다. 새 세션을 모두 연결하려면 설정 → Code(또는 Claude Code)의 *Connect new sessions to Remote Control*을 켭니다. 이 설정은 새 세션에 적용됩니다. PC나 앱을 다시 시작한 뒤 다시 연 세션은 Remote Control이 꺼져 있을 수 있으니, 꺼져 있으면 그 세션에 `/remote-control`을 입력하세요.
 - **터미널.** `claude --remote-control`로 시작하거나 세션 안에서 `/remote-control`을 입력합니다. 모든 세션에 켜려면 `/config`에서 *Enable Remote Control for all sessions*를 켭니다.
 - **폰.** 같은 계정으로 로그인한 Claude 앱(또는 claude.ai/code)에서 Code를 열면 PC의 세션이 이름으로 보입니다.
 - **Session Pager에서 바로 열기.** iPhone에서는 Session Pager 폰 화면 맨 위 *안경에서 보던 세션*의 *Claude 앱에서 열기*를 누르면 그 세션이 Claude 앱에서 바로 열립니다. Remote Control이 켜진 세션만 열 수 있습니다. iPhone에 Claude 앱이 설치되어 있고 PC의 Claude Code와 같은 계정으로 로그인되어 있어야 합니다. 앱이 없을 때 어떻게 되는지는 아직 확인하지 못했습니다. 플러그인 1.1.0과 PC 프로그램 1.2.0부터입니다. 다른 폰은 아직 확인하지 못해 이 카드가 나오지 않습니다.

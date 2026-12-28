@@ -243,6 +243,10 @@ turn off.
 - **Linux.** Turn off automatic sleep on AC power in your desktop's power settings.
 - After a restart (updates included), the PC program does not run until you log in, and the
   sessions you had stop.
+- **After you restart the PC.** Log in, then open each session you were using again in the Claude
+  app (in a terminal, `claude --resume`). Until then a session can be listed on the glasses but
+  takes no quick phrase or answer. If a session you opened again still shows no quick phrases on
+  the glasses, send it a prompt on the PC.
 
 ### Type into a session from your phone (Claude Remote Control)
 
@@ -256,6 +260,8 @@ without it.
   first.
 - **Desktop app (Windows too).** Type `/remote-control` (or `/rc`) in a session. To connect every
   new session, turn on *Connect new sessions to Remote Control* in Settings → Code (or Claude Code).
+  That setting is for new sessions. A session you open again after restarting the PC or the app may
+  have Remote Control off: if so, type `/remote-control` in it.
 - **Terminal.** Start with `claude --remote-control`, or type `/remote-control` in a session. To
   turn it on for every session, turn on *Enable Remote Control for all sessions* in `/config`.
 - **Phone.** In the Claude app (or claude.ai/code), signed in to the same account, open Code: the
