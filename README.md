@@ -94,7 +94,10 @@ is restarted.
   server you leave on does not hide a finished session for good. Scroll moves the bar; tap opens the
   session beside it.
 - **A session**: its last answer in pages. Tap or scroll turns the page. Double tap goes back to
-  the list; double tap on the list asks whether to leave.
+  the list; double tap on the list asks whether to leave. The top right names the model and the effort
+  level the session ran with at its last tool call or turn end, on its requests and questions too. It
+  stays empty until the PC program has heard of one. Checked with Claude Code 2.1.358; a version
+  that does not tell its hooks the model leaves it empty.
 - **A request** (a tool wants permission, or a question with choices): read it, tap, then scroll
   to a choice and tap. Double tap leaves without answering; the dialog on the PC stays open, so
   you can answer there too. A question that ended a turn also lists your quick phrases after its
@@ -114,7 +117,7 @@ is restarted.
 - **The glasses menu**: usage, mark all read, and the approval switch.
 
 The phone page has the settings, in groups: **Glasses** (Approve and answer, Send phrases, Time to
-send, Hide read sessions), **Quick phrases** (drag a phrase by its handle, or press and hold it, to
+send, Speaking time if you turned speaking on, Hide read sessions), **Quick phrases** (drag a phrase by its handle, or press and hold it, to
 change the order; the glasses list them in that order), and **General** (language: English or Korean; Demo mode, which
 needs no PC).
 
@@ -129,9 +132,9 @@ needs no PC).
   every command, so read each request in full before you approve it.
 - A request is shown in full before the choices appear, and the first row of every list is a
   guide row that chooses nothing.
-- The glasses can send only phrases you stored on the phone page. Free text cannot be sent.
-  *Type on your phone* sends no text either: it asks the session for a notification, and you type
-  in the Claude app.
+- The glasses send phrases you stored on the phone page and, once you turn it on, words you say
+  ([Speak to a session](#speak-to-a-session-windows)). *Type on your phone* sends no text: it asks
+  the session for a notification, and you type in the Claude app.
 - Every request and closing question that reaches the PC program through the permission hook
   is written to `audit.log` in the data folder, with how it ended and what was picked.
 - Turning *Approve and answer* off on the phone page (or in the glasses menu) hands everything
@@ -165,7 +168,8 @@ needs no PC).
   that session or agent.
   The commands inside a skill are held only where every Claude Code on the PC (the claude command,
   and the copies the desktop app and editor extensions carry) is 2.1.332 or later, as older
-  versions do not know that hook; setup says when it leaves it out.
+  versions do not know that hook; setup says when it leaves it out. After spoken words it holds less
+  ([Speak to a session](#speak-to-a-session-windows)).
 
 ## Codex conversations (Windows)
 
@@ -194,6 +198,45 @@ questions needs 1.4.0 of both.
 - **On your iPhone.** *Open in the ChatGPT app* on the phone page opens the address of that
   conversation at chatgpt.com. What it shows on every phone and account has not been checked.
 - It uses your Codex usage, like a prompt you type.
+
+## Speak to a session (Windows)
+
+Off at first. Run `session-pager voice on` on the PC to turn it on. It shows what it will download
+and asks first: the whisper.cpp speech program from GitHub and a Whisper model from Hugging Face,
+about 583 MB together, both under the MIT licence. It checks the size and SHA-256 of both files. It
+needs 64-bit Windows, plugin 1.7.0 and PC program 1.7.0. `session-pager voice off` deletes the files.
+
+- **How.** Where the glasses list your quick phrases for a Claude Code session, *Speak* comes above
+  them. Pick it, say what you want (up to 20 seconds, or 30 or 40
+  as you set it on the phone page) and tap once. Your PC turns it into text and
+  the glasses show it. *Send this* sends it as shown, *Speak again* starts over, and a double tap
+  leaves without sending. Nothing goes to the session until you pick a row that sends.
+- **The microphone.** The glasses ask before it opens for the first time with a PC. It is open only
+  while they say that they are getting ready or listening.
+- **Where the sound goes.** From the glasses through the Even Realities app on your phone to your own
+  PC, the same way as everything else here. The PC keeps the sound and the text in memory only: no
+  file and no log holds them. `audit.log` notes how many characters were sent. The text you send
+  becomes a prompt of that session, which Claude Code keeps and sends to Anthropic like any other.
+- **Read it before you send it.** Speech recognition makes mistakes, and it writes down a voice
+  beside you too. It listens for the language set on the phone page.
+- **A merge or a push.** Spoken words are not checked against the risky list as stored phrases are:
+  you can say "push it". When the text names a merge or a push, one more row allows what it names,
+  such as *Send and allow merge + push*. Sent with that row, a plain `git push` and the merge of a
+  GitHub pull request (`gh pr merge`) go on, in that turn only. A force push, a deletion on the
+  remote, pushing all tags, a push that skips its checks and an admin merge do not. *Send this* allows
+  nothing. "Do not push" shows the row too, so read before you pick. Claude Code's own permission
+  settings are separate and may still ask or refuse.
+- **The guard after you speak.** The rest, such as a release, a deletion, a payment or an account, is
+  held until you type in that session on the PC, as after any answer or phrase from the glasses
+  ([What the glasses can and cannot do](#what-the-glasses-can-and-cannot-do)). After spoken words the
+  guard lets go on what it would hold after those: writing files outside the project, files such as
+  notes under `.claude`, reading a settings file, and commands that only have a word like release or
+  login in a name or a text. Settings, hooks, secret files and files that a shell or Windows runs by
+  itself stay held.
+- **Not for Codex.** The guard does not reach Codex, so its conversations do not list *Speak*.
+- Checked so far with one person in a quiet room, on one PC: the text came 3 to 7 seconds after the
+  tap. It also worked after the phone had been locked for over five minutes, with the app opened from
+  the glasses. Noisy places have not been checked.
 
 ## When you are away from the PC
 
@@ -250,8 +293,8 @@ turn off.
 
 ### Type into a session from your phone (Claude Remote Control)
 
-The glasses can send only stored phrases, and what the guard holds back is released only by typing
-in that session. Away from the PC, Claude Code's Remote Control lets you type into the PC's
+The glasses send only stored phrases and what you say, and what the guard holds back is released
+only by typing in that session (but for a merge or a push you allow as you speak). Away from the PC, Claude Code's Remote Control lets you type into the PC's
 sessions from the Claude app on your phone. It is not part of Session Pager, and Session Pager works
 without it.
 
@@ -380,7 +423,7 @@ without it.
   `session-pager revoke <id>` removes one.
 - Kept on the PC, in the data folder (`~/.session-pager`): the current session list (for each
   session its folder path, latest prompt and tool lines, transcript path, last answer up to 6,000
-  characters, task list up to 200 characters a step, no step with credential-looking text, and
+  characters, model and effort level, task list up to 200 characters a step, no step with credential-looking text, and
   the ids and kinds of its background tasks, not what they run),
   until the session ends or 12 hours after its last event; a log of event names and glasses
   gestures without session text; the audit log; the settings; your original status line setting;
@@ -412,6 +455,7 @@ without it.
 | `session-pager serve on\|off` | The Tailscale Serve mapping |
 | `session-pager autostart on\|off` | Start when you sign in |
 | `session-pager usage on\|off` | The plan usage check (`claude -p /usage` every five minutes while the glasses watch) |
+| `session-pager voice on\|off` | [Speaking](#speak-to-a-session-windows): download the speech program and its model (about 583 MB) / delete them |
 | `session-pager uninstall` | Remove the hooks, autostart and the Serve mapping. `--purge` also deletes the data folder |
 
 Options: `--yes` answers yes to every question, `--lang en|ko` picks the language of the tool.
@@ -427,6 +471,7 @@ Options: `--yes` answers yes to every question, `--lang en|ko` picks the languag
 | No sessions on the glasses | Hooks installed? (`session-pager status`.) A session opened before setup may need a new prompt or a restart. If you use `CLAUDE_CONFIG_DIR`, run setup in a terminal where it is set: setup then changes that folder |
 | Usage shows "no data" on the glasses | The `claude` command must be on the PATH of the account that runs the PC program (on Windows `claude.exe`, or the `claude.cmd` of an npm install) |
 | No *Type on your phone* on the glasses | It shows only for a session with Remote Control on whose ended turn takes a quick phrase (*Approve and answer* and *Send phrases* on, within *Time to send*). It is away while a pick waits for its result (at most 10 minutes) and for two minutes after a notification was sent. After two failed requests in a row, it stays away from that session until you type in it, on the PC or in the Claude app. With no quick phrases stored, only under a closing question. It needs plugin 1.2.0 and PC program 1.2.0 |
+| No *Speak* on the glasses | It needs `session-pager voice on` on a Windows PC, plugin 1.7.0 and PC program 1.7.0. It shows where a Claude Code session takes a quick phrase, not for Codex |
 | No notification after *Type on your phone* | Read the session's last answer: it is asked to say whether it sent one. Is the Claude app on the phone signed in to the same account, with notifications allowed? Claude Code may skip the notification when it judges that you are at the PC. Open the session yourself (*Open in the Claude app* on an iPhone), or pick the row again when it comes back (another turn; if that one fails too, the row stays away until you type in the session) |
 | A request does not offer choices on the glasses | It is on the risky list, approval on the glasses is off, or the permission hook was not installed (run `session-pager setup` again). Answer on the PC or phone |
 | "SessionEnd hook [...] failed" when Claude Code exits | The program folder the hooks run (or node) was moved or deleted; `session-pager status` names the missing file. Run the line of step 1 of [Set up](#set-up-about-five-minutes) again (it puts the program back and points the hooks at it), or run it with `uninstall` in place of `setup` |

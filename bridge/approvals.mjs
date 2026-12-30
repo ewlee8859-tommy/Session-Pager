@@ -10,7 +10,7 @@
 import { randomBytes } from 'node:crypto'
 import { clip, projectName, redact, toolSummary } from './state.mjs'
 import { lines } from './i18n.mjs'
-import { answerText, sayText } from './turn-ask.mjs'
+import { answerText, sayText, spokenLine } from './turn-ask.mjs'
 import { TURN_END_HOOK_S } from './config.mjs'
 
 export const HOLD_MS = 290_000 // the hook's own timeout is 300 s (bridge/install.mjs)
@@ -179,8 +179,9 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
   // the session does not take a phrase picked for that one.
   // phone: '폰에서 직접 입력' instead of a phrase: the turn gets the fixed request line (text is
   // null) and the audit log 'phone … phone input'.
+  // spoken: words the wearer said and read (bridge/voice.mjs). The audit log gets their length only.
   const takesPhrase = (e) => e.via === 'stop' && e.glasses && !e.noSay
-  function say(sessionId, text, entryId = null, { phone = false } = {}) {
+  function say(sessionId, text, entryId = null, { phone = false, spoken = false, allow = [] } = {}) {
     const entry = entryId === null
       ? [...pending.values()].find((e) => takesPhrase(e) && e.sessionId === sessionId)
       : [pending.get(entryId)].find((e) => e && takesPhrase(e) && e.sessionId === sessionId)
@@ -190,9 +191,9 @@ export function createApprovals({ now = Date.now, holdMs = HOLD_MS, askHoldMs = 
       finish(entry, { text: lines(lang()).phone }, 'phone')
       return { status: 200, entry }
     }
-    entry.picked = text
+    entry.picked = spoken ? `(spoken, ${[...text].length} characters${allow.length ? `, ${allow.join(' and ')} allowed` : ''})` : text
     entry.summary = entry.summary || 'say'
-    finish(entry, { text: sayText(text, lang()) }, 'said')
+    finish(entry, spoken ? { text: spokenLine(text, lang(), allow), spoken, allow } : { text: sayText(text, lang()) }, 'said')
     return { status: 200, entry }
   }
 

@@ -61,7 +61,7 @@ export function stateFromArgs(argv, env = process.env) {
 // rules do this, and chmod changes nothing there.
 export const STATE_FILES = ['key', 'local-token', 'devices.json', 'settings.json', 'state.json', 'approval.json', 'statusline-original.json', 'claude-dir.json',
   'usage-off.json', 'revive.json', 'codex-sends.json', 'bridge.log', 'bridge.log.1', 'audit.log', 'audit.log.1']
-export const STATE_FOLDERS = ['backup', 'usage-cwd', 'guard', 'revive'] // revive: bridge/revive.mjs, takeTry
+export const STATE_FOLDERS = ['backup', 'usage-cwd', 'guard', 'revive', 'voice'] // revive: bridge/revive.mjs, takeTry; voice: bridge/voice-setup.mjs
 export function keepPrivate(dir) {
   if (process.platform === 'win32') return
   for (const name of STATE_FILES) {
@@ -359,13 +359,16 @@ export const DONE_HIDE_HOURS = [1, 3, 12]
 // How long a session whose turn ended takes an answer or a phrase from the glasses (owner
 // 2026-12-17: "언제든 깨우는 옵션"): 'hour' or 'any', until the Stop hook's own limit.
 export const SAY_HOLDS = ['hour', 'any']
+// How long one may talk to the glasses at a time, in seconds (owner 2026-12-30: "몇초까지 할지를 정하는
+// 옵션"). A tap ends it before that. bridge/voice.mjs has room for the text of the longest.
+export const TALK_SECONDS = [20, 30, 40]
 // The background Stop hook's limit in seconds (bridge/install.mjs, stop-hook.mjs). Seven days:
 // 'any' holds until the next prompt, a new turn or the session's end, and this is only the
 // backstop. Kept far below the largest timer (about 24.8 days).
 export const TURN_END_HOOK_S = 604_800
 
 // codex: conversations of the Codex desktop app in the list too (bridge/codex.mjs).
-const DEFAULTS = { lang: null, say: true, phrases: null, doneHideHours: 12, sayHold: 'hour', codex: false }
+const DEFAULTS = { lang: null, say: true, phrases: null, doneHideHours: 12, sayHold: 'hour', talkSeconds: 20, codex: false }
 
 // One phrase as it will be stored, or null when it cannot be a list row.
 export function cleanPhrase(value) {
@@ -396,6 +399,10 @@ export function cleanSettings(patch, risky = () => null) {
   if ('sayHold' in patch) {
     if (!SAY_HOLDS.includes(patch.sayHold)) return { ok: false, error: 'sayHold' }
     value.sayHold = patch.sayHold
+  }
+  if ('talkSeconds' in patch) {
+    if (!TALK_SECONDS.includes(patch.talkSeconds)) return { ok: false, error: 'talkSeconds' }
+    value.talkSeconds = patch.talkSeconds
   }
   if ('codex' in patch) {
     if (typeof patch.codex !== 'boolean') return { ok: false, error: 'codex' }
@@ -431,7 +438,7 @@ export function createSettings(dir) {
   // What the bridge works with: defaults filled in.
   function get() {
     const lang = stored.lang ?? osLang()
-    return { lang, say: stored.say, doneHideHours: stored.doneHideHours, sayHold: stored.sayHold, codex: stored.codex, phrases: stored.phrases ?? DEFAULT_PHRASES[lang], customPhrases: stored.phrases !== null }
+    return { lang, say: stored.say, doneHideHours: stored.doneHideHours, sayHold: stored.sayHold, talkSeconds: stored.talkSeconds, codex: stored.codex, phrases: stored.phrases ?? DEFAULT_PHRASES[lang], customPhrases: stored.phrases !== null }
   }
 
   function set(value) {

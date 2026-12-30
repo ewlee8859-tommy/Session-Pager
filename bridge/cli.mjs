@@ -14,6 +14,7 @@
 //   session-pager serve on|off     the Tailscale Serve mapping for the bridge
 //   session-pager autostart on|off start the bridge when you sign in
 //   session-pager usage on|off     the plan usage check (claude -p /usage while the glasses watch)
+//   session-pager voice on|off     writing down what is said to the glasses (bridge/voice-setup.mjs)
 //   session-pager hooks <...>      the hook installer itself (plan | install | uninstall | status)
 //   session-pager uninstall        remove hooks, autostart and the Serve mapping (--purge: data too)
 // Options: --yes (yes to every question), --lang ko|en, --port <n>, --verbose
@@ -39,6 +40,7 @@ import { markStopped, markTried, readRevive } from './revive.mjs'
 import { phoneAddress, runTailscale, serveConfig, serveOffArgs, serveOnArgs, servePlan, tailnet } from './tailscale.mjs'
 import { claudeSettingsDir, forgetClaudeDir, forgetSettingsFile, recordedSettings, samePath, unreadableRecord } from './title.mjs'
 import { clearUsageOff, usageSkipReason, usageState, writeUsageOff } from './usage.mjs'
+import { strangersInVoice, voiceCommand } from './voice-setup.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_PORT = 4177
@@ -64,6 +66,7 @@ const WORDS = {
       '  serve on|off     Tailscale Serve 연결',
       '  autostart on|off 로그인할 때 자동 시작',
       '  usage on|off     안경에 보일 요금제 사용량 확인(claude -p /usage, 5분마다) 켜기·끄기',
+      '  voice on|off     안경에 대고 한 말을 이 PC에서 받아쓰기 켜기·끄기(약 580 MB)',
       '  uninstall        훅·자동 시작·Serve 연결 지우기(--purge: 저장한 자료까지)',
       '옵션: --yes(모두 예), --lang ko|en, --port <번호>, --verbose',
     ],
@@ -275,6 +278,7 @@ const WORDS = {
       '  serve on|off     the Tailscale Serve mapping',
       '  autostart on|off start when you sign in',
       '  usage on|off     the plan usage check for the glasses (claude -p /usage, every 5 minutes)',
+      '  voice on|off     write down on this PC what you say to the glasses (about 580 MB)',
       '  uninstall        remove hooks, autostart and the Serve mapping (--purge: stored data too)',
       'Options: --yes (yes to all), --lang ko|en, --port <n>, --verbose',
     ],
@@ -472,7 +476,7 @@ export function parseArgs(argv) {
   const rest = []
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
-    if (['--port', '--lang', '--state', '--file'].includes(arg)) values[arg.slice(2)] = argv[(i += 1)]
+    if (['--port', '--lang', '--state', '--file', '--from'].includes(arg)) values[arg.slice(2)] = argv[(i += 1)]
     else if (arg.startsWith('--')) flags.add(arg.slice(2))
     else rest.push(arg)
   }
@@ -1249,7 +1253,8 @@ export function notOurs(dir, home = homedir()) {
   try {
     const names = readdirSync(dir)
     const backups = names.includes('backup') ? listing(join(dir, 'backup')).filter((name) => !BACKUP_NAME.test(name)).map((name) => join('backup', name)) : []
-    return [...names.filter((name) => !ours.has(name)), ...backups]
+    const voice = names.includes('voice') ? strangersInVoice(listing(join(dir, 'voice'))).map((name) => join('voice', name)) : []
+    return [...names.filter((name) => !ours.has(name)), ...backups, ...voice]
   } catch {
     return []
   }
@@ -1632,6 +1637,7 @@ export async function main(argv, { io = terminal(), deps = {}, home = homedir() 
   if (command === 'serve') return serve(ctx)
   if (command === 'autostart') return autostart(ctx)
   if (command === 'usage') return usage(ctx)
+  if (command === 'voice') return voiceCommand({ what: rest[1], dir, lang, from: values.from ?? null, out: io.out, confirm: (question) => confirm(ctx, question), ...ctx.deps.voice })
   if (command === 'uninstall') return uninstall(ctx)
   if (command === 'hooks') return hooks(hookArgs(ctx, ...argv.slice(argv.indexOf('hooks') + 1).filter((arg, i, all) => !['--port', '--file', '--state'].includes(arg) && !['--port', '--file', '--state'].includes(all[i - 1]))), undefined, { home })
   if (command === 'version' || flags.has('version')) return void io.out(VERSION) ?? 0

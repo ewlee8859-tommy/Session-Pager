@@ -1044,6 +1044,8 @@ export async function run(argv, print = (line = '') => console.log(line), { home
         out('    MCP tool that sends, publishes, merges, deletes or drives a browser or the desktop;')
         out('    Claude Code\'s own tools when they publish, upload, send or delete outside the PC,')
         out('    such as DesignSync, Artifact or PublishPlugin) and tells Claude to ask you on the PC.')
+        out('    After spoken words it holds less: files outside the project and commands that only')
+        out('    name such a word go on, and a merge or a push you allowed with them, for that turn.')
         out('    It calls nothing.')
         const skill = skillFit()
         if (skill.ok) {

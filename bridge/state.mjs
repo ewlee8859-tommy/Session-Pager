@@ -661,6 +661,27 @@ export function projectName(cwd) {
   return basename((cwd ?? '').replace(/[\\/]+$/, '')) || '(폴더 없음)'
 }
 
+// What a session's model is called, from the id Claude Code or Codex gives it: 'claude-opus-5-6' reads
+// 'Opus 5.6', 'gpt-6.3-astra' 'GPT-6.3 Astra'. By rule, not by a list: a new model reads right without a
+// new version. An id of another shape stands as it is when it is a plain short word; '' for anything else:
+// the address of a cloud account's own model names that account.
+const MAX_MODEL = 24
+export function modelName(id) {
+  const raw = typeof id === 'string' ? id.trim().replace(/\[[^\]]*\]$/, '') : ''
+  const claude = /(?:^|[./])claude-(?:(\d+(?:-\d{1,2})?)-)?([a-z]+)(?:-(\d{1,2})(?:-(\d{1,2}))?)?(?![a-z0-9])/i.exec(raw)
+  if (claude) {
+    const [, before, family, major, minor] = claude
+    const version = before ? before.replace('-', '.') : [major, minor].filter(Boolean).join('.')
+    return clip([capital(family.toLowerCase()), version].filter(Boolean).join(' '), MAX_MODEL)
+  }
+  const gpt = /^gpt-(\d+(?:\.\d+)*[a-z]?)((?:-[a-z]+)*)(?:-\d[\d-]*)?$/i.exec(raw)
+  if (gpt) return clip([`GPT-${gpt[1]}`, ...gpt[2].split('-').filter(Boolean).map(capital)].join(' '), MAX_MODEL)
+  return /^[\w.@+-]+$/.test(raw) ? clip(redact(raw), MAX_MODEL) : ''
+}
+const capital = (word) => word.charAt(0).toUpperCase() + word.slice(1)
+// How hard it thinks: the level's own word ('low' … 'max'; the glasses put it into their language). '' = none.
+export const effortLevel = (level) => (typeof level === 'string' && /^[a-z]{1,12}$/.test(level) && level !== 'none' ? level : '')
+
 // One line describing what a tool is about to do, for the session screen.
 export function toolSummary(toolName, input = {}) {
   const pick = (...keys) => keys.map((k) => input?.[k]).find((v) => typeof v === 'string' && v.trim())
@@ -950,6 +971,17 @@ export function createStore({ now = () => Date.now() } = {}) {
     return stepText(s) !== before
   }
 
+  // What the session ran with last, as the hooks of its tool calls and turn ends say (seen with 2.1.358; its
+  // start and a new prompt do not say it). A helper's calls name the helper's own, and an event that comes late
+  // an older one: neither counts. No news by itself: it goes along with whatever the glasses are told next.
+  function ranWith(s, input, when) {
+    const model = modelName(input.model)
+    if (!model || input.agent_id || (when !== null && typeof s.ranAt === 'number' && when < s.ranAt)) return
+    Object.assign(s, { model, effort: effortLevel(input.effort?.level) })
+    if (when !== null) s.ranAt = when
+  }
+  const ran = (s) => (s.model ? { model: s.model, ...(s.effort ? { effort: s.effort } : {}) } : {})
+
   // Applies one Claude Code hook input. Returns true when the snapshot changed.
   // at: when the hook that sent it started (bridge/config.mjs, AT_HEADER), null when not known.
   // Claude Code does not wait for the event hooks, so an event can arrive after a later one. An
@@ -989,6 +1021,7 @@ export function createStore({ now = () => Date.now() } = {}) {
     // Where the session's transcript is (for "이전 대화 읽기"). Stays on this PC: session() and
     // snapshot() leave it out.
     if (typeof input.transcript_path === 'string' && input.transcript_path) s.transcript = input.transcript_path
+    ranWith(s, input, when)
     // What a helper asked is settled when it goes on to its next call (Claude Code 2.1.355 does not stop
     // the hook that waits here when the PC answers; calls it makes at once start together), and when it
     // gives its result in the turn it worked in.
@@ -1205,7 +1238,7 @@ export function createStore({ now = () => Date.now() } = {}) {
       if (before && before.app !== 'codex') continue
       const s = upsert(v.id, v.cwd)
       s.app = 'codex'
-      const shown = () => JSON.stringify([s.title, s.project, s.state, s.unread, s.notice, s.prompt, s.answer, s.error, s.turn, s.asked])
+      const shown = () => JSON.stringify([s.title, s.project, s.state, s.unread, s.notice, s.prompt, s.answer, s.error, s.turn, s.asked, s.model, s.effort])
       const was = before ? shown() : ''
       const ended = v.state !== 'working'
       const state = v.state === 'working' ? (v.still ? 'idle' : 'working') : v.state === 'stopped' ? 'idle' : 'done'
@@ -1220,6 +1253,7 @@ export function createStore({ now = () => Date.now() } = {}) {
       }
       s.error = v.state === 'failed' ? CODEX_FAILURE[v.error?.kind] ?? (clip(redact(firstLine(v.error?.message)), 200) || '알 수 없는 오류') : ''
       s.notice = v.still ? STILL : ''
+      Object.assign(s, { model: modelName(v.model), effort: effortLevel(v.effort) })
       s.asked = state === 'working' && v.asks?.length ? clip(askedText(v.asks.at(-1).title), MAX_STEP) : '' // it goes on working meanwhile
       s.unread = news || (state === 'done' && s.unread)
       if (s.state !== state || s.turn !== v.turn || !before) s.since = v.startedAt ?? v.at
@@ -1311,7 +1345,7 @@ export function createStore({ now = () => Date.now() } = {}) {
       .sort((a, b) => rank(a) - rank(b) || (b.since ?? b.at) - (a.since ?? a.at))
       .map((s) => {
         const { id, project, title, at, unread, tool, prompt, error, app } = s
-        return { id, project, title, state: shownState(s), at, unread, notice: asking(s)?.notice ?? s.notice, tool, prompt, error, doing: doing(s), ...(behind(s) ? { behind: behind(s) } : {}), ...(app ? { app } : {}) }
+        return { id, project, title, state: shownState(s), at, unread, notice: asking(s)?.notice ?? s.notice, tool, prompt, error, doing: doing(s), ...(behind(s) ? { behind: behind(s) } : {}), ...(app ? { app } : {}), ...ran(s) }
       })
     return { version, now: now(), sessions: list, usage: { fiveHour: usage.fiveHour, weekly: usage.weekly, at: usage.at } }
   }
@@ -1319,7 +1353,8 @@ export function createStore({ now = () => Date.now() } = {}) {
   function session(id) {
     const s = sessions.get(id)
     if (!s) return null
-    const { transcript, steps: _steps, current, tasks, task, fresh, taskFresh, since, eventAt, startAt, promptAt, answerFrom, planAt, taskAt, turn, asked, over, behind: _behind, asks, openedAt, ...shown } = s
+    const { transcript, steps: _steps, current, tasks, task, fresh, taskFresh, since, eventAt, startAt, promptAt, answerFrom, planAt, taskAt, turn, asked, over, behind: _behind, asks, openedAt, model, effort, ranAt, ...rest } = s
+    const shown = { ...rest, ...ran(s) }
     if (!behind(s)) return { ...shown, state: shownState(s), notice: asking(s)?.notice ?? s.notice, doing: doing(s) }
     // Its last answer can be read meanwhile. Plugins up to 1.2 show of a working session only its request
     // and its last tool call: they get the answer in the place of that call.
@@ -1344,20 +1379,24 @@ export function createStore({ now = () => Date.now() } = {}) {
     // it does not know on to the phone, and it writes this file without them.
     const behindTurns = []
     const opened = {} // (apart for the same reason)
-    const list = [...sessions.values()].map(({ over, behind: tasks, asks, asked, openedAt, ...s }) => {
+    const models = {}
+    const list = [...sessions.values()].map(({ over, behind: tasks, asks, asked, openedAt, model, effort, ranAt, ...s }) => {
       if (over || asks?.length || tasks?.length) behindTurns.push({ id: s.id, over: Boolean(over), behind: tasks ?? [], asks: asks ?? [] })
       if (typeof openedAt === 'number') opened[s.id] = openedAt
+      if (model) models[s.id] = { model, effort, ...(typeof ranAt === 'number' ? { at: ranAt } : {}) }
       return s
     })
-    return { savedAt: now(), sessions: list, usage, behindTurns, opened }
+    return { savedAt: now(), sessions: list, usage, behindTurns, opened, models }
   }
   function load(data) {
     if (!data || !Array.isArray(data.sessions)) return
     for (const saved of data.sessions) {
       const openedAt = Number.isFinite(data.opened?.[saved?.id]) ? Math.min(data.opened[saved.id], now()) : undefined
       if (!saved?.id || now() - lastSeen({ at: saved.at, openedAt }) > STALE_MS) continue
-      const { over: _over, behind: _behind, asks: _asks, openedAt: _openedAt, ...s } = saved // (these come from behindTurns and opened, read with care)
+      const { over: _over, behind: _behind, asks: _asks, openedAt: _openedAt, model: _model, effort: _effort, ranAt: _ranAt, ...s } = saved // (these come from behindTurns, opened and models, read with care)
       if (openedAt !== undefined) s.openedAt = openedAt
+      const last = Object.hasOwn(data.models ?? {}, s.id) ? data.models[s.id] : null
+      if (typeof last?.model === 'string') Object.assign(s, { model: clip(last.model, MAX_MODEL), effort: effortLevel(last.effort), ...(Number.isFinite(last.at) ? { ranAt: last.at } : {}) })
       // Saved by an older bridge: no task list yet.
       sessions.set(s.id, { steps: [], current: -1, tasks: {}, task: '', fresh: false, taskFresh: false, since: s.at ?? now(), ...s })
     }

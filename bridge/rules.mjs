@@ -66,7 +66,7 @@ const DEPLOYING = /\b(deploy|publish|release)\b/i
 const DEPLOYING_ALONE = /(?<![\w.-])(deploy|publish|release)(?![\w.-])/i
 const MOVES = /^\s*(cd|chdir|pushd|sl|Set-Location|Push-Location)\s/i
 const GIT_FOLDER = new RegExp(String.raw`^\s*git\s+-C\s+(${QUOTED})`)
-const deploying = {
+export const DEPLOY_WORD = {
   test: (command) => command.split(/[;&|\r\n]/).some((part) => {
     if (!DEPLOYING.test(part) || /[`({]/.test(part)) return DEPLOYING.test(part)
     if (MOVES.test(part)) return DEPLOYING_ALONE.test(part)
@@ -116,7 +116,7 @@ export const PHONE_ONLY_COMMANDS = [
   [git(String.raw`worktree\s+remove\b${REST}\s(-f|--force)\b`), '삭제'],
   [/\bgh\s+(pr\s+(merge|create|close|edit|comment|review|ready)|issue\s+(create|comment|close|edit|delete|transfer)|gist\s+(create|edit|delete)|release|repo\s+(delete|create|edit|rename|archive|fork|sync)|secret|variable|auth|api|ssh-key|gpg-key|workflow\s+(run|enable|disable))\b/i, 'GitHub'],
   // deploying and publishing
-  [deploying, '배포'],
+  [DEPLOY_WORD, '배포'],
   [/\b(vercel|netlify|firebase|flyctl|fly|heroku|wrangler|amplify)\b/i, '배포'],
   [/\b(kubectl|helm|terraform|pulumi)\b/i, '인프라'],
   [/\bdocker\s+(push|rm|rmi|system\s+prune|volume\s+rm)\b/i, '컨테이너'],
@@ -166,12 +166,16 @@ function inside(path, cwd) {
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
-// The first rule a command matches, as written or in its plain form, with its carried-on lines
-// joined in each way (JOINS) and not joined; null when none does.
-export function riskyCommandReason(command) {
+// A command as the rules read it: as written and in its plain form, with its carried-on lines joined in
+// each way (JOINS) and not joined.
+export function commandForms(command) {
   const all = new Set([command, plainCommand(command, { join: false })])
   if (CARRIED.test(command)) for (const join of Object.keys(JOINS)) all.add(plainCommand(command, { join }))
-  const forms = [...all]
+  return [...all]
+}
+// The first rule a command matches in one of its forms; null when none does.
+export function riskyCommandReason(command) {
+  const forms = commandForms(command)
   for (const [pattern, reason] of PHONE_ONLY_COMMANDS) if (forms.some((form) => pattern.test(form))) return reason
   return null
 }

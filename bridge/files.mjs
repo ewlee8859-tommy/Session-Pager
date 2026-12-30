@@ -26,6 +26,7 @@ export const RUNTIME = [
   'rules.mjs',
   'server.mjs',
   'session-rule.mjs',
+  'spoken.mjs',
   'state.mjs',
   'statusline.mjs',
   'stop-hook.mjs',
@@ -33,6 +34,8 @@ export const RUNTIME = [
   'title.mjs',
   'turn-ask.mjs',
   'usage.mjs',
+  'voice-setup.mjs',
+  'voice.mjs',
 ]
 
 // The package.json of an installed copy and of the release package: no dependencies at all. The

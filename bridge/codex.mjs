@@ -13,6 +13,7 @@
 //                              working (29 s to 2.4 h more in 23 of 23 seen), and the answer is a message
 //                              of the user's like any other
 //   event_msg token_count      { rate_limits }                           how much of the plan is used
+//   turn_context               { model, effort }                         what the turn runs with, right after its start
 // The format is Codex's own and not documented. The records are only read, never written, and
 // anything unexpected means "nothing known" about that conversation.
 //
@@ -45,6 +46,7 @@ export const STILL_MS = 60 * 60_000 // a turn whose record has not grown for thi
 const STARTED = Buffer.from('"type":"task_started"')
 const ENDS = [Buffer.from('"type":"task_complete"'), Buffer.from('"type":"turn_aborted"')]
 const MARKS = [STARTED, ...ENDS]
+const CONTEXT = Buffer.from('"type":"turn_context"') // (a kind of line of its own, no event_msg)
 const COUNTED = [Buffer.from('"type":"token_count"')]
 const ASKED = [Buffer.from('"type":"UserMessage"'), Buffer.from('"type":"user_message"')]
 const SPOKEN = Buffer.from('"type":"AgentMessage"')
@@ -102,13 +104,14 @@ const TURN_EVENTS = new Set(['task_started', 'task_complete', 'turn_aborted'])
 function parse(line) {
   try {
     const event = JSON.parse(line.toString('utf8'))
+    if (event?.type === 'turn_context') return { at: time(event.timestamp), payload: { type: 'turn_context', model: event.payload?.model, effort: event.payload?.effort } }
     return event?.type === 'event_msg' && event.payload && typeof event.payload === 'object' ? { at: time(event.timestamp), payload: event.payload } : null
   } catch {
     return null
   }
 }
 
-// Goes back from `end` to `floor` over the event lines that hold one of the marks: take(event, start)
+// Goes back from `end` to `floor` over the event lines (and turn contexts) that hold one of the marks: take(event, start)
 // gets each (`start` is where its line begins) and ends the search with anything but undefined. The
 // marks cannot stand inside a string (its quotes would be escaped), but they could stand deeper in
 // some other line: such a line does not begin right before the mark.
@@ -129,7 +132,7 @@ function lastEvent(fd, floor, end, marks, take) {
       const nl = before.lastIndexOf(NEWLINE)
       if (nl === -1 && mark > HEAD_BYTES) continue
       const start = mark - before.length + nl + 1
-      if (before.indexOf(EVENT, nl + 1) === -1) continue
+      if (before.indexOf(EVENT, nl + 1) === -1 && !buffer.subarray(at, at + CONTEXT.length).equals(CONTEXT)) continue
       // The whole line is mostly here already: a record can hold thousands of them.
       const close = start >= from ? buffer.indexOf(NEWLINE, at) : -1
       const line = close === -1 ? lineAt(fd, start, end) : close - (start - from) <= PARSE_BYTES ? buffer.subarray(start - from, close) : null
@@ -189,6 +192,7 @@ const textOf = (content) => (Array.isArray(content) ? content.filter((part) => p
 
 // What one event changes in a conversation's turn.
 function applyEvent(c, { at, payload }) {
+  if (payload.type === 'turn_context') return void (c.ran = payload)
   const turn = typeof payload.turn_id === 'string' ? payload.turn_id : null
   if (payload.type === 'task_started') {
     c.turn = { id: turn, state: 'working', at: at ?? c.seen, answer: '', error: null }
@@ -212,9 +216,10 @@ function said(c, text) {
 }
 
 // createCodexReader({ home }).poll() -> the listed conversations, each as it is now:
-//   { id, cwd, title, turn, state: 'working' | 'done' | 'failed' | 'stopped', at, startedAt, still, prompt, answer, error, asks }
+//   { id, cwd, title, turn, state: 'working' | 'done' | 'failed' | 'stopped', at, startedAt, still, prompt, answer, error, asks, model, effort }
 // `turn` is null when the record's last turn event was not found (then: working while it grows).
 // asks: the questions of that turn nobody has answered, [{ item, index, title, options }].
+// model, effort: what the last turn runs or ran with, as Codex names them; null when not found.
 // .usage() -> how much of the plan is used, { fiveHour, weekly, month, at }: as Claude's
 // (bridge/state.mjs), and the 30 days some plans count.
 // steady: a clock nobody sets, in ms.
@@ -271,13 +276,13 @@ export function createCodexReader({ home = codexHome(), now = () => Date.now(), 
       const id = RECORD.exec(path.slice(path.search(/[^\\/]+$/)))[1]
       const mine = owner(path, id)
       if (mine === undefined) continue
-      known.set(path, mine && { id, path, cwd: mine.cwd, offset: -1, size: -1, seen: null, turn: null, prompt: '', asks: [], unknown: false })
+      known.set(path, mine && { id, path, cwd: mine.cwd, offset: -1, size: -1, seen: null, turn: null, prompt: '', asks: [], ran: null, unknown: false })
     }
   }
 
   // From the end: where the lines end, when the last one was written, and the last turn event.
   function fromEnd(c, fd, size) {
-    Object.assign(c, { turn: null, prompt: '', asks: [], seen: null, unknown: false })
+    Object.assign(c, { turn: null, prompt: '', asks: [], ran: null, seen: null, unknown: false })
     const end = lineStart(fd, size)
     c.offset = end ?? size
     if (!end) return
@@ -288,16 +293,17 @@ export function createCodexReader({ home = codexHome(), now = () => Date.now(), 
     const asks = []
     let closed = false
     const note = ({ payload }) => {
-      if (payload.type === 'user_message' || payload.item?.type === 'UserMessage') closed = true
+      if (payload.type === 'turn_context') c.ran ??= payload // the last one: a long turn says it again
+      else if (payload.type === 'user_message' || payload.item?.type === 'UserMessage') closed = true
       else if (payload.type === 'item_completed' && !closed) asks.unshift(...questionsOf(payload.item))
     }
-    const found = lastEvent(fd, Math.max(0, end - SCAN_BYTES), end, [...MARKS, SPOKEN, ...ASKED], (event, start) => (TURN_EVENTS.has(event.payload.type) ? { event, start } : note(event)))
+    const found = lastEvent(fd, Math.max(0, end - SCAN_BYTES), end, [...MARKS, CONTEXT, SPOKEN, ...ASKED], (event, start) => (TURN_EVENTS.has(event.payload.type) ? { event, start } : note(event)))
     c.unknown = !found && end > SCAN_BYTES // a turn so long that its start is out of reach
     if (!found) return
     applyEvent(c, found.event)
     // What was asked stands shortly after the turn's start, which can be far back for an ended one.
     const working = c.turn.state === 'working'
-    const began = working ? found.start : lastEvent(fd, Math.max(0, found.start - SCAN_BYTES), found.start, [STARTED, SPOKEN, ...ASKED], (event, start) => (event.payload.type === 'task_started' ? start : note(event)))
+    const began = working ? found.start : lastEvent(fd, Math.max(0, found.start - SCAN_BYTES), found.start, [STARTED, CONTEXT, SPOKEN, ...ASKED], (event, start) => (event.payload.type === 'task_started' ? start : note(event)))
     c.asks = asks
     if (began !== null) c.prompt = askedIn(fd, began, working ? end : found.start)
   }
@@ -326,7 +332,7 @@ export function createCodexReader({ home = codexHome(), now = () => Date.now(), 
       const nl = buffer.indexOf(NEWLINE, a)
       if (nl === -1) break
       const head = buffer.subarray(a, Math.min(nl, a + HEAD_BYTES))
-      const wanted = MARKS.some((mark) => head.includes(mark)) || ASKED.some((mark) => head.includes(mark)) || (head.includes(SPOKEN) && buffer.subarray(a, nl).includes(QUESTIONS))
+      const wanted = MARKS.some((mark) => head.includes(mark)) || head.includes(CONTEXT) || ASKED.some((mark) => head.includes(mark)) || (head.includes(SPOKEN) && buffer.subarray(a, nl).includes(QUESTIONS))
       const event = !wanted ? null : nl - a <= PARSE_BYTES ? parse(buffer.subarray(a, nl)) : parseHead(head)
       if (event) applyEvent(c, event)
       seen = stampOf(head) ?? seen
@@ -380,7 +386,7 @@ export function createCodexReader({ home = codexHome(), now = () => Date.now(), 
     return {
       id: c.id, cwd: c.cwd, title: names.byId.get(c.id) ?? '', turn: turn?.id ?? null, state: turn?.state ?? 'working',
       at: turn && turn.state !== 'working' ? turn.at : c.seen, startedAt: turn?.state === 'working' ? turn.at : null, still,
-      prompt: c.prompt, answer: turn?.answer ?? '', error: turn?.error ?? null, asks: c.asks,
+      prompt: c.prompt, answer: turn?.answer ?? '', error: turn?.error ?? null, asks: c.asks, model: c.ran?.model ?? null, effort: c.ran?.effort ?? null,
     }
   }
   // One that was opened and never asked anything has no turn: not listed. An ended turn counts from

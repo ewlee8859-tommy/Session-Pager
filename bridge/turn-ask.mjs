@@ -672,3 +672,9 @@ export function sayBlockedReason(stopInput, wrapUp = null) {
 export function sayText(text, lang = 'ko') {
   return lines(lang).say(oneLine(text))
 }
+// The same for words spoken to the glasses. They come as one line already and are never cut: voice.mjs
+// (spokenText, MAX_SPOKEN) gives nothing longer than the line has room for. The guard and the glasses know the line by its first sentence, the same as a phrase's.
+// allow: the acts the user allowed with them (spoken.mjs, WORD_ACTS).
+export function spokenLine(text, lang = 'ko', allow = []) {
+  return lines(lang).spoken(text, allow)
+}

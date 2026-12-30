@@ -59,7 +59,7 @@ import { createCodexSender } from './codex-send.mjs'
 import { AGAIN_HEADER, AT_HEADER, LOCAL_HEADER, LOCAL_TOKEN_FILE, NONCE_HEADER, PROOF_HEADER, TURN_END_HOOK_S, VERSION, bridgeProof, cleanSettings, createSettings, isNonce, keepPrivate,
   stateDir, workspaceRoot, writePrivate } from './config.mjs'
 import { createDevices } from './devices.mjs'
-import { markName, typedPrompt, writeMark } from './guard-hook.mjs'
+import { endGrant, markName, markOf, typedPrompt, writeMark } from './guard-hook.mjs'
 import { AUTH_HEADER, AUTH_VERSION, createChallenges, devSeed, parseAuth, phoneKeyPair, publicKey, verifySignature } from './phone-auth.mjs'
 import { readEndBefore, readHistory, readTurnEnd } from './history.mjs'
 import { glassesLine, isLang, localizeItems, localizeSession, localizeSnapshot } from './i18n.mjs'
@@ -71,6 +71,8 @@ import { tailnetLogin } from './tailscale.mjs'
 import { MAX_CHOICES, WRAP_UP, askPhoneOnlyReason, choicesPhoneOnlyReason, turnEndQuestion, wrapUpAsk } from './turn-ask.mjs'
 import { claudeEnv, claudeRoots, savedClaudeDir, transcriptTitle } from './title.mjs'
 import { claudeVersion, runUsageCommand, usageState, writeUsageOff } from './usage.mjs'
+import { createVoice } from './voice.mjs'
+import { namedActs } from './spoken.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 export const WORKSPACE = resolve(HERE, '..', '..', '..')
@@ -144,6 +146,8 @@ export function hookAt(req, now = Date.now()) {
 // unknown. A request that says nothing (a caller from before 1.0.0, a test) is ordered as it
 // arrives.
 export const hookTimeBad = (req, now = Date.now()) => Boolean(req.headers[AT_HEADER]) && hookAt(req, now) === null
+// The events that end a session's turn (bridge/guard-hook.mjs, endGrant).
+const TURN_OVER = new Set(['Stop', 'StopFailure', 'SessionEnd'])
 // When a Stop hook that asks again started (bridge/stop-hook.mjs: this program restarted while it
 // waited, or was not running when its turn ended), or null when that cannot be one: no longer ago
 // than the hook's own limit (bridge/config.mjs, TURN_END_HOOK_S).
@@ -249,6 +253,8 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   // codexOptions: for tests, what createCodexSender takes besides (its program, its waits), and
   // usageEveryMs of the reader.
   codexRoot = null, codexOptions = {},
+  // voiceOptions: for tests, what createVoice takes besides (whether its program is there, the program).
+  voiceOptions = {},
   // onStop: called for POST /local/stop (the command-line tool's `stop`); without it that route answers 404.
   onStop = null,
   // hosts: names /api/* also answers under, besides addresses, localhost and *.ts.net.
@@ -354,6 +360,15 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   // refused when sent: it is not offered on the glasses, and no turn waits for it. It stays stored
   // (the settings page names it) rather than the settings going for one phrase.
   const sendable = () => settings.get().phrases.filter((p) => !askPhoneOnlyReason(p))
+  // Words spoken to the glasses (bridge/voice.mjs), where the user put the speech program on this PC.
+  // They go to a session of Claude's as a phrase does. The word list for phrases does not read them: it
+  // is wide on purpose and refused 4 of the owner's 5 trial sentences (2026-12-28: "로그인 버튼도 …
+  // 크게", "푸시는 하지 말고 …"). What stops a push, a release or a deletion is the guard, as with
+  // any phrase: the session's mark is written before the words reach it. A Codex conversation has no
+  // such guard and takes none.
+  const voice = createVoice({ dir, lang: () => settings.get().lang, seconds: () => settings.get().talkSeconds, log, ...voiceOptions })
+  let voiceReady = voice.installed() // looked at again now and then (usageTimer)
+  const voiceOn = () => voiceReady && settings.get().say
   // session id -> Remote Control id, of listed sessions (refreshRemote). Kept here only, not in the
   // store: so never in state.json, /api/session or /api/info.
   let remote = new Map()
@@ -608,7 +623,8 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     // from Claude's for the same reason. asks: questions with choices, in the form of `approvals` and
     // apart from them too: plugins up to 1.3 would show a pick as taken at once.
     const codex = codexOn() ? { say: say ? codexSayable(snap.sessions) : {}, asks, sent: codexSender.state(), usage: codexUsage } : null
-    return { ...snap, approvals: list, glassesApproval, lang: current.lang, say, phrases: say ? sendable() : [], sayable: say ? approvals.sayable() : [], sayIds: say ? approvals.sayIds() : {}, endIds,
+    // voice: the sessions in sayable take spoken words too (PC programs from 1.5.0 on).
+    return { ...snap, voice: say && voiceReady, approvals: list, glassesApproval, lang: current.lang, say, phrases: say ? sendable() : [], sayable: say ? approvals.sayable() : [], sayIds: say ? approvals.sayIds() : {}, endIds,
       remoteIds, phoneAsk, phoneAsked: phoneAskedAt, codex }
   }
   // A phrase for a Codex conversation: [status, error]. Only for the ended turn the glasses showed
@@ -677,6 +693,10 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
   // /stop-wait): dropped when the session goes on (a new prompt, its end, a failed turn, an
   // answer or a phrase from the glasses). A held turn's entry takes the same id.
   const turnEnds = new Map()
+  // A turn of the session ended (at: when, if known): what spoken words allowed was for that turn.
+  function grantOver(id, at) {
+    if (!endGrant(dir, id, at ?? Date.now())) log(`the end of what spoken words allowed could not be written ${String(id).slice(0, 8)}`)
+  }
   function turnGoesOn(id, at = null) {
     const end = turnEnds.get(id)
     if (!end || (at !== null && end.at !== null && at < end.at)) return
@@ -992,7 +1012,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     return {
       app: 'session-pager', version: VERSION, lang: current.lang, say: current.say, phrases: current.phrases, customPhrases: current.customPhrases,
       refusedPhrases: current.phrases.filter((p) => askPhoneOnlyReason(p)),
-      doneHideHours: current.doneHideHours, sayHold: current.sayHold, codex: codexReader ? current.codex : null, glassesApproval, owner: fromOwner(req), loginKnown: approvalLogin === false || ownerLogin !== null,
+      doneHideHours: current.doneHideHours, sayHold: current.sayHold, talkSeconds: voiceReady ? current.talkSeconds : null, codex: codexReader ? current.codex : null, glassesApproval, owner: fromOwner(req), loginKnown: approvalLogin === false || ownerLogin !== null,
       device: device ? { id: device.id, name: device.name } : null, devices: devices.list().length,
     }
   }
@@ -1098,6 +1118,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         log(`${path === '/hook' ? input.hook_event_name : 'status'} ${String(input.session_id ?? '').slice(0, 8)} ${raw.length}B${path === '/status' ? (input.rate_limits ? ' limits' : ' no-limits') : ''}${input.hook_event_name === 'Stop' && Array.isArray(input.background_tasks) ? ` behind=${input.background_tasks.length}${behindKinds(input.background_tasks)}` : ''}${input.hook_event_name === 'SessionStart' && /^[a-z]{1,16}$/.test(input.source) ? ` ${input.source}` : ''}${updated ? ' *' : ''}`)
         if (updated) changed()
         if (path === '/hook') {
+          if (TURN_OVER.has(input.hook_event_name) && !input.agent_id) grantOver(input.session_id, at)
           if (updated && isReopened(input)) void endedBefore(input, at ?? Date.now())
           noteWrapUp(input, at, hookTimeBad(req))
           approvals.sessionEvent(input, at, (helper) => store.helperAsks(input.session_id, helper)) // the session moved on: its pending requests are over
@@ -1148,8 +1169,9 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         // A question answered on the glasses: from here until the user types in this session, the
         // guard (bridge/guard-hook.mjs) denies what the glasses could not approve as a command. The
         // mark goes first; without it the session would go on with the answer unguarded, so the
-        // PC's dialog decides.
-        if (output && entry.kind === 'question' && output.hookSpecificOutput?.decision?.behavior === 'allow' && !writeMark(dir, input.session_id, 'answer')) {
+        // PC's dialog decides. In a turn that spoken words began it stays theirs.
+        const turnMark = markOf(dir, input.session_id)
+        if (output && entry.kind === 'question' && output.hookSpecificOutput?.decision?.behavior === 'allow' && !writeMark(dir, input.session_id, 'answer', Date.now(), turnMark?.spoken ? turnMark : {})) {
           log(`permission ${input.session_id.slice(0, 8)} the guard mark could not be written: no decision`)
           res.writeHead(204)
           return res.end()
@@ -1196,6 +1218,8 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           log('stop-wait a session id that cannot name a guard mark: nothing')
           return none()
         }
+        // The turn is over, and with it what spoken words allowed for it.
+        grantOver(id, hookAt(req))
         const later = () => {
           log(`stop-wait ${short} to ask again: this program is stopping`)
           send(res, 200, { again: true })
@@ -1344,7 +1368,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         const noPhrase = question || off ? null
           : unordered() ? 'order unknown'
             : !settings.get().say ? 'phrases off'
-              : !sendable().length ? 'no phrases'
+              : !sendable().length && !voiceOn() ? 'no phrases'
                 : null
         if (off || (!question && noPhrase)) {
           // A new turn ended: whatever this session asked before is no longer the open question.
@@ -1385,12 +1409,12 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
         // From here until the user types in this session, the guard (bridge/guard-hook.mjs) denies
         // what the glasses could not approve as a command. The mark goes first; without it the
         // session would go on with the answer unguarded, so it gets nothing.
-        if (!writeMark(dir, id, kind)) {
+        if (!writeMark(dir, id, kind, Date.now(), output.spoken ? { spoken: true, allow: output.allow } : {})) {
           log(`stop-wait ${short} the guard mark could not be written: nothing`)
           lost('no guard mark')
           return none()
         }
-        return send(res, 200, output)
+        return send(res, 200, { text: output.text })
       }
 
       if (path.startsWith('/api/')) {
@@ -1526,7 +1550,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
           if (store.markAllSeen()) changed()
           return send(res, 200, { ok: true })
         }
-        if (req.method === 'POST' && (path.startsWith('/api/decide/') || path.startsWith('/api/say/') || path === '/api/approval-mode' || path === '/api/settings')) {
+        if (req.method === 'POST' && (path.startsWith('/api/decide/') || path.startsWith('/api/say/') || path.startsWith('/api/voice/') || path === '/api/approval-mode' || path === '/api/settings')) {
           await refreshLogin()
           if (!fromOwner(req)) {
             // The login itself is never logged, only that it did not match.
@@ -1564,10 +1588,38 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
             if ('sayHold' in checked.value) approvals.rehold()
             if ('codex' in checked.value || 'sayHold' in checked.value) refreshCodex()
             if (checked.value.say === false) approvals.releaseHeld('phrases turned off', { asks: false, open: true })
-            else if (!sendable().length) approvals.releaseHeld('no phrases', { asks: false, open: true })
+            else if (!sendable().length && !voiceOn()) approvals.releaseHeld('no phrases', { asks: false, open: true })
             store.touch()
             changed()
             return send(res, 200, info(req, device))
+          }
+          // Somebody talks to the glasses: start {session, entry}, add {id, n, pcm}, end {id, count}, cancel {id}.
+          if (path.startsWith('/api/voice/')) {
+            const step = path.slice('/api/voice/'.length)
+            if (step === 'start') {
+              const { session: sessionId, entry } = body
+              if (typeof sessionId !== 'string' || !/^[\w-]{1,80}$/.test(sessionId) || typeof entry !== 'string' || !/^[\w-]{1,40}$/.test(entry)) return send(res, 400, { error: 'session' })
+              if (!glassesApproval || !settings.get().say) return send(res, 409, { error: 'off' })
+              if (approvals.sayIds()[sessionId] !== entry) return send(res, 404, { error: 'gone' })
+              const begun = voice.start(sessionId, entry)
+              log(`voice ${sessionId.slice(0, 8)} start ${begun.status}`)
+              return send(res, begun.status, begun.status === 200 ? { id: begun.id, seconds: begun.seconds } : { error: begun.error })
+            }
+            if (typeof body.id !== 'string' || !/^[\w-]{1,40}$/.test(body.id)) return send(res, 400, { error: 'id' })
+            if (step === 'cancel') return send(res, voice.cancel(body.id).status, { ok: true })
+            if (step === 'add') {
+              if (!Number.isInteger(body.n) || typeof body.pcm !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(body.pcm)) return send(res, 400, { error: 'piece' })
+              const added = voice.add(body.id, body.n, Buffer.from(body.pcm, 'base64'))
+              return send(res, added.status, added.status === 200 ? { ok: true } : { error: added.error })
+            }
+            if (step === 'end') {
+              if (!Number.isInteger(body.count)) return send(res, 400, { error: 'count' })
+              const { status, error, text, why } = await voice.end(body.id, body.count)
+              // allow: what the words name that the wearer may allow with them (bridge/spoken.mjs).
+              const allow = namedActs(text)
+              return send(res, status, status !== 200 ? { error } : why ? { why } : { text, ...(allow.length ? { allow } : {}) })
+            }
+            return send(res, 404, { error: 'not found' })
           }
           if (path.startsWith('/api/say/')) {
             const sessionId = path.slice('/api/say/'.length)
@@ -1608,6 +1660,20 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
               return send(res, status, error ? { error } : { ok: true, pending: true })
             }
             if (!glassesApproval || !current.say) return send(res, 409, { error: 'off' })
+            // Spoken words: the id of a text this PC wrote down and the wearer has read, never a text.
+            // allow: the wearer picked the row that also allows what the words name; which acts those are
+            // this PC reads from its own text.
+            if (body.voice !== undefined) {
+              if (typeof body.voice !== 'string' || (body.allow !== undefined && body.allow !== true) || body.text !== undefined || typeof body.entry !== 'string' || !/^[\w-]{1,40}$/.test(body.entry)) return send(res, 400, { error: 'voice' })
+              const text = voice.take(body.voice, sessionId, body.entry)
+              const allow = body.allow === true ? namedActs(text) : []
+              const result = text === null ? { status: 404, error: 'gone' } : approvals.say(sessionId, text, body.entry, { spoken: true, allow })
+              log(`say ${result.status} ${sessionId.slice(0, 8)} spoken${allow.length ? ` allow=${allow.join('+')}` : ''}`)
+              if (result.status !== 200) return send(res, result.status, { error: result.error })
+              turnGoesOn(sessionId)
+              if (store.wake(sessionId)) changed()
+              return send(res, 200, { ok: true })
+            }
             // Only a phrase the owner stored on the settings page: the phone sends no free text.
             if (typeof body.text !== 'string' || !current.phrases.includes(body.text)) return send(res, 400, { error: 'phrase' })
             if (askPhoneOnlyReason(body.text)) return send(res, 409, { error: 'risky' })
@@ -1679,6 +1745,14 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
     if (watching && !now) log('glasses stopped polling') // phone locked, app in the background, or Tailscale off
     watching = now
     void checkUsage()
+    // `session-pager voice on` or `off` was run meanwhile.
+    if (voice.installed() !== voiceReady) {
+      voiceReady = !voiceReady
+      log(`voice ${voiceReady ? 'ready' : 'gone'}`)
+      if (!voiceReady && !sendable().length) approvals.releaseHeld('no phrases', { asks: false, open: true })
+      store.touch()
+      changed()
+    }
   }, Math.min(30_000, usageEveryMs))
   // A held request needs someone looking at the glasses: when they stop polling, hand it back.
   const heldTimer = setInterval(() => {
@@ -1752,6 +1826,7 @@ export async function startBridge({ port = DEFAULT_PORT, dir = STATE_DIR, key = 
       clearInterval(codexTimer)
       clearInterval(usageTimer)
       clearInterval(heldTimer)
+      voice.close()
       const codexClosed = codexSender?.close() // a phrase that has not got in is taken back first
       // Every waiting Stop hook is told to ask the next bridge (bridge/stop-hook.mjs); every other
       // waiting hook gets "no decision".

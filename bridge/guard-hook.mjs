@@ -44,6 +44,9 @@
 // command too long to read at once is the one exception: the mark is looked at first, and only a
 // session with one has it read (see READ_MS). It calls nothing, and on any error it prints nothing
 // (the call goes on as without the hook).
+// After words spoken to the glasses (the mark says so) the call is read once more, by bridge/spoken.mjs:
+// files outside the project, words a command does not run and what the user allowed with the words go on
+// (owner 2026-12-30). A pick and a phrase are held as before.
 // UserPromptSubmit takes the mark away for a prompt the user typed. Claude Code sends this event
 // also when a notice wakes the session (the wake-up with the pick itself, a background task that
 // ended) and when a task the session scheduled fires (CronCreate, /loop): Claude Code names who
@@ -55,12 +58,16 @@ import { pathToFileURL } from 'node:url'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { glassesLine, toEn } from './i18n.mjs'
 import { MAX_COMMAND, phoneOnlyReason, riskyCommandReason } from './rules.mjs'
+import { WORD_ACTS, spokenCommandReason, spokenFileReason } from './spoken.mjs'
 
 export const GUARD_FOLDER = 'guard'
 // How long a mark counts when the user types nothing: a session left running overnight on an
 // answer stays held, one whose mark was never taken away (its prompt hook did not run) does not
 // stay held for good.
 export const MARK_MS = 12 * 60 * 60_000
+// How long what the words allowed counts at most. It ends with the turn (endGrant, called when the bridge
+// hears of the turn's end); this is for a turn whose end it never hears of.
+export const GRANT_MS = 2 * 60 * 60_000
 // A command up to MAX_COMMAND characters is read whole at once, as on the glasses. A longer one is
 // read whole by the same rules too (a pipe, a quote or a $( may carry a command over several
 // lines), but only in a session with a mark, and in a worker thread that gets READ_MS: the time
@@ -85,9 +92,10 @@ export function markFile(dir, id) {
   return name ? join(dir, GUARD_FOLDER, name) : null
 }
 
-// Leaves the mark of a session (kind: 'answer', 'say' or 'phone'). true once it is written; false when it
+// Leaves the mark of a session (kind: 'answer', 'say' or 'phone'; spoken: the words were spoken, and
+// allow: the acts the user allowed with them, for this turn). true once it is written; false when it
 // could not be (the bridge then hands nothing on). Marks too old to count go at the same time.
-export function writeMark(dir, id, kind, now = Date.now()) {
+export function writeMark(dir, id, kind, now = Date.now(), { spoken = false, allow = [] } = {}) {
   const file = markFile(dir, id)
   if (!file) return false
   try {
@@ -95,7 +103,7 @@ export function writeMark(dir, id, kind, now = Date.now()) {
     try {
       unlinkSync(`${file}.tmp`)
     } catch {}
-    writeFileSync(`${file}.tmp`, `${JSON.stringify({ at: now, kind })}\n`, { mode: 0o600 })
+    writeFileSync(`${file}.tmp`, `${JSON.stringify({ at: now, kind, ...(spoken ? { spoken: true, allow } : {}) })}\n`, { mode: 0o600 })
     renameSync(`${file}.tmp`, file)
   } catch {
     return false
@@ -119,10 +127,10 @@ function pruneMarks(dir, now) {
   }
 }
 
-// When the session's mark was left, if it still counts; else null. The time in the file, or the
+// The session's mark, if it still counts: { at, spoken, allow }; else null. The time in the file, or the
 // file's own when what it holds cannot be read: a mark is there, so the session took something
-// from the glasses.
-export function markedAt(dir, id, now = Date.now()) {
+// from the glasses (and nothing says it was spoken).
+export function markOf(dir, id, now = Date.now()) {
   const file = markFile(dir, id)
   if (!file) return null
   let stat
@@ -133,12 +141,25 @@ export function markedAt(dir, id, now = Date.now()) {
   }
   if (!stat.isFile()) return null
   let at = null
+  let spoken = false
+  let allow = []
   try {
-    const value = JSON.parse(readFileSync(file, 'utf8'))?.at
-    if (typeof value === 'number' && Number.isFinite(value)) at = value
+    const value = JSON.parse(readFileSync(file, 'utf8'))
+    if (typeof value?.at === 'number' && Number.isFinite(value.at)) at = value.at
+    spoken = at !== null && value.spoken === true
+    if (spoken && Array.isArray(value.allow) && now - at < GRANT_MS && at <= now) allow = WORD_ACTS.filter((act) => value.allow.includes(act))
   } catch {}
   at ??= stat.mtimeMs
-  return now - at < MARK_MS ? at : null
+  return now - at < MARK_MS ? { at, spoken, allow } : null
+}
+export const markedAt = (dir, id, now = Date.now()) => markOf(dir, id, now)?.at ?? null
+
+// The turn the words were for has ended at `now`: what they allowed is over, the mark stays. The bridge
+// calls it at every turn end of the session; one from before the mark ends nothing. false when the mark
+// could not be written anew (GRANT_MS then ends it).
+export function endGrant(dir, id, now = Date.now()) {
+  const mark = markOf(dir, id, now)
+  return !mark?.allow.length || writeMark(dir, id, 'say', mark.at, { spoken: true })
 }
 
 // Takes the session's mark away. true when none is left.
@@ -177,8 +198,12 @@ export function typedPrompt(prompt, source = undefined) {
 // --- What the glasses could not approve -------------------------------------------------------
 // The rules' reason for a command (bridge/rules.mjs). One over MAX_COMMAND characters goes to
 // readLong: the hook's first look gives LATER for it (see READ_MS), the worker reads it whole.
+// This program's own files that decide what is held and who may answer, named in a command: a session
+// does not write its own mark.
+const OWN_FILE = /\.session-pager[\\/]+(guard|local-token|devices)/i
 export function commandReason(command, readLong = riskyCommandReason) {
   const text = String(command ?? '')
+  if (OWN_FILE.test(text)) return '설정·비밀'
   if (text.length <= MAX_COMMAND) return riskyCommandReason(text)
   if (text.length > MAX_GUARDED) return '긴 명령'
   return readLong(text)
@@ -338,11 +363,23 @@ export function guardReason(toolName, toolInput = {}, cwd = '', readLong = risky
   return codeReason(toolInput ?? {}, readLong)
 }
 
+// The same after spoken words (bridge/spoken.mjs): what the rules above hold is looked at once more.
+export function spokenGuardReason(toolName, toolInput = {}, cwd = '', allow = []) {
+  const reason = guardReason(toolName, toolInput, cwd)
+  if (reason === null || reason === '긴 명령') return reason
+  if (COMMAND_TOOLS.includes(toolName)) {
+    const command = String(toolInput?.command ?? '')
+    return OWN_FILE.test(command) ? reason : commandLabel(spokenCommandReason(command, allow))
+  }
+  if (toolName === 'Edit' || toolName === 'Write' || toolName === 'NotebookEdit') return spokenFileReason(String(toolInput?.file_path ?? toolInput?.notebook_path ?? ''), cwd)
+  return reason
+}
+
 // Reads a tool call whose command the first look left to later, whole, in a worker thread (this
 // file again) that gets `ms`: the reason, null, or '긴 명령' when it was not read in time (ending
 // the worker stops a rule that is still running) or could not be read at all.
 const WHOLE = 'sessionPagerGuardRead'
-export function readWhole(toolName, toolInput = {}, cwd = '', ms = READ_MS) {
+export function readWhole(toolName, toolInput = {}, cwd = '', ms = READ_MS, spoken = null) {
   return new Promise((ok) => {
     let worker = null
     let ended = false
@@ -355,7 +392,7 @@ export function readWhole(toolName, toolInput = {}, cwd = '', ms = READ_MS) {
     }
     const timer = setTimeout(() => end('긴 명령'), ms)
     try {
-      worker = new Worker(new URL(import.meta.url), { workerData: { [WHOLE]: { toolName, toolInput, cwd } } })
+      worker = new Worker(new URL(import.meta.url), { workerData: { [WHOLE]: { toolName, toolInput, cwd, spoken } } })
     } catch {
       return end('긴 명령')
     }
@@ -369,15 +406,21 @@ export function readWhole(toolName, toolInput = {}, cwd = '', ms = READ_MS) {
 // What the session reads when a call is denied, in the language set on the phone. Only a prompt
 // the user types lifts the guard: an answer in a question dialog (AskUserQuestion) is no prompt,
 // so the session is told to end its turn and ask in its reply.
-export function denyReason(toolName, reason, lang = 'ko') {
+export function denyReason(toolName, reason, lang = 'ko', spoken = false) {
+  if (spoken && lang === 'en') {
+    return `Session Pager guard: ${toolName} (${toEn(reason)}) is denied. This session went on with words the user spoke to the glasses, and those do not approve this. A merge or a push goes on only when the user allowed it with the words, for that turn, and only a plain one: no force push, no deletion. Ask the user on the PC before doing this: end your turn and ask in your reply. Only a reply the user types in this session lifts the guard; an answer in a question dialog (AskUserQuestion) does not.`
+  }
+  if (spoken) {
+    return `Session Pager 안전장치: ${toolName}(${reason}) 호출을 막았습니다. 이 세션은 사용자가 안경에서 소리 내어 한 말로 이어지고 있고, 그 말은 이 일을 승인하지 않습니다. 병합과 푸시는 사용자가 말과 함께 허락한 턴에서만, 강제 푸시나 삭제가 아닌 보통의 것만 됩니다. 진행하기 전에 PC에서 사용자에게 확인하세요. 턴을 마치고 답변에서 물어보세요. 안전장치는 사용자가 이 세션에 직접 입력한 답으로만 풀리고, 질문 창(AskUserQuestion)의 답으로는 풀리지 않습니다.`
+  }
   if (lang === 'en') {
     return `Session Pager guard: ${toolName} (${toEn(reason)}) is denied. This session went on with an answer or a phrase from the glasses, and that does not approve a push, release, merge, deletion or anything else the glasses cannot approve as a command. Ask the user on the PC before doing this: end your turn and ask in your reply. Only a reply the user types in this session lifts the guard; an answer in a question dialog (AskUserQuestion) does not.`
   }
   return `Session Pager 안전장치: ${toolName}(${reason}) 호출을 막았습니다. 이 세션은 안경에서 받은 답이나 말로 이어지고 있고, 그 답이나 말은 푸시·배포·병합·삭제처럼 안경에서 승인할 수 없는 일을 승인하지 않습니다. 진행하기 전에 PC에서 사용자에게 확인하세요. 턴을 마치고 답변에서 물어보세요. 안전장치는 사용자가 이 세션에 직접 입력한 답으로만 풀리고, 질문 창(AskUserQuestion)의 답으로는 풀리지 않습니다.`
 }
 // event: the hook's own event (PreToolUse, or PreSkillShellCommand for a command inside a skill).
-export const denyOutput = (toolName, reason, lang, event = 'PreToolUse') =>
-  ({ hookSpecificOutput: { hookEventName: event, permissionDecision: 'deny', permissionDecisionReason: denyReason(toolName, reason, lang) } })
+export const denyOutput = (toolName, reason, lang, event = 'PreToolUse', spoken = false) =>
+  ({ hookSpecificOutput: { hookEventName: event, permissionDecision: 'deny', permissionDecisionReason: denyReason(toolName, reason, lang, spoken) } })
 
 // What the hook prints for one input ('' for nothing).
 export async function guard(args, text, now = Date.now()) {
@@ -399,10 +442,14 @@ export async function guard(args, text, now = Date.now()) {
     // Only now the data folder and its settings (the module that finds them takes a while to load).
     const { createSettings, stateFromArgs } = await import('./config.mjs')
     const dir = stateFromArgs(args)
-    if (markedAt(dir, input.session_id, now) === null) return ''
-    if (reason === LATER) reason = await readWhole(tool, input.tool_input, cwd)
+    const mark = markOf(dir, input.session_id, now)
+    if (mark === null) return ''
+    // After spoken words a command is read twice, by rules that go through all of it: in the worker, which
+    // has a time limit, when it is long.
+    if (reason === LATER) reason = await readWhole(tool, input.tool_input, cwd, READ_MS, mark.spoken ? mark.allow : null)
+    else if (mark.spoken) reason = spokenGuardReason(tool, input.tool_input, cwd, mark.allow)
     if (!reason) return ''
-    return JSON.stringify(denyOutput(tool, reason, createSettings(dir).get().lang, event))
+    return JSON.stringify(denyOutput(tool, reason, createSettings(dir).get().lang, event, mark.spoken))
   }
   if (event === 'UserPromptSubmit' && typedPrompt(input.prompt, input.source) && markName(input.session_id)) {
     const { stateFromArgs } = await import('./config.mjs')
@@ -413,8 +460,8 @@ export async function guard(args, text, now = Date.now()) {
 
 // The worker of readWhole.
 if (!isMainThread && workerData?.[WHOLE]) {
-  const { toolName, toolInput, cwd } = workerData[WHOLE]
-  parentPort.postMessage(guardReason(toolName, toolInput, cwd))
+  const { toolName, toolInput, cwd, spoken } = workerData[WHOLE]
+  parentPort.postMessage(spoken ? spokenGuardReason(toolName, toolInput, cwd, spoken) : guardReason(toolName, toolInput, cwd))
 }
 
 if (isMainThread && import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
